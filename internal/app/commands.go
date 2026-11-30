@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"codex-feishu/internal/config"
+	"codex-feishu/internal/creation"
 	"codex-feishu/internal/feishu"
 	"codex-feishu/internal/rules"
 	"codex-feishu/internal/store"
@@ -173,6 +174,15 @@ func (c Commands) Handle(ctx context.Context, in InboundCommand) error {
 			break
 		}
 		req.Kind = strings.TrimPrefix(command, "/")
+	case creation.ThreadSessionCommand:
+		switch {
+		case !operator:
+			feedback("创建话题会话仅限操作者使用。")
+		case !c.Config.Creation.Enabled || !c.Config.Creation.TopicsEnabled:
+			feedback("本部署尚未启用话题会话创建。")
+		default:
+			feedback("请在有权限的飞书话题内 @机器人，发送 /thread-session [任务内容]。")
+		}
 	case "/help":
 		if len(fields) > 2 {
 			feedback("用法：/help 查看全部指令；/help 指令名 查看具体用法，例如 /help model 或 /help /notify。")

@@ -119,6 +119,7 @@ func inspectDoctor(ctx context.Context, path string, codexOnly, requireRunning b
 			"topics_enabled":           cfg.Creation.TopicsEnabled,
 			"entry_chat_ids_count":     len(cfg.Creation.EntryChatIDs),
 			"workgroup_chat_ids_count": len(cfg.Creation.WorkgroupChatIDs),
+			"quick_start_configured":   cfg.Creation.QuickStartDirectory != "",
 			"allowed_roots_count":      len(cfg.Creation.AllowedRoots),
 			"common_directories_count": len(cfg.Creation.CommonDirectories),
 			"directory_search_depth":   cfg.CreationDirectorySearchDepth(),

@@ -517,10 +517,17 @@ func (s *Store) ClaimMirrorWithMentions(ctx context.Context, host, thread, key s
 		a.Operation = "reply"
 	}
 	if binding.FollowMode == "topic" {
-		a.FollowMode, a.RootMessageID, a.PlatformThreadID = "topic", binding.RootMessageID, binding.PlatformThreadID
+		a.RootMessageID, a.PlatformThreadID = binding.RootMessageID, binding.PlatformThreadID
+	} else if m.ParentMessageID != "" {
+		a.RootMessageID, a.PlatformThreadID, err = inputSourceTopic(ctx, tx, host, thread, m.ParentMessageID)
+		if err != nil {
+			return a, false, err
+		}
+	}
+	if a.RootMessageID != "" {
+		a.FollowMode = "topic"
 		if a.Operation != "update" {
-			a.Operation = "reply"
-			a.ParentMessageID = binding.RootMessageID
+			a.Operation, a.ParentMessageID = "reply", a.RootMessageID
 		}
 	}
 	_, isCOT, err := cot.Parse(m.Card)

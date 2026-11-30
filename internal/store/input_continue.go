@@ -59,13 +59,17 @@ func (s *Store) ReceiveSubmissionInput(ctx context.Context, scope SubmissionScop
 		return Receipt{}, false, ErrConflict
 	}
 	var seen int
-	if err = tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM m0_receipts WHERE app_id=? AND message_id=?`, scope.AppID, in.MessageID).Scan(&seen); err != nil {
+	if err = tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM m0_receipts WHERE app_id=? AND message_id=?) OR `+creationSourceExists,
+		scope.AppID, in.MessageID, scope.HostID, scope.AppID, in.MessageID).Scan(&seen); err != nil {
 		return Receipt{}, false, err
 	}
 	if seen != 0 {
 		return Receipt{}, false, tx.Commit()
 	}
 	r, fresh, err := claimInputTx(ctx, tx, scope, chat, in.MessageID, in.Body, "received")
+	if err == nil {
+		err = recordInputSourceTopicTx(ctx, tx, r.ID, in.SourceRootID, in.SourceThreadID)
+	}
 	if err == nil {
 		err = stageWorktreeRestoreGrantTx(ctx, tx, scope, r.ID)
 	}

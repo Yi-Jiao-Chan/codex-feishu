@@ -26,6 +26,7 @@
     "workgroup_chat_ids": [],
     "allowed_roots": [],
     "common_directories": [],
+    "quick_start_directory": "",
     "topics_enabled": false,
     "draft_ttl_seconds": 0
   },

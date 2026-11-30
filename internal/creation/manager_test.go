@@ -258,6 +258,21 @@ func (g *managerGateway) ReplyCard(ctx context.Context, parent, card, _ string) 
 	}
 	return id, nil
 }
+func (g *managerGateway) ReplyTopicCard(ctx context.Context, parent, card, uuid string) (string, error) {
+	id, err := g.ReplyCard(ctx, parent, card, uuid)
+	if err != nil {
+		return "", err
+	}
+	var root, platform string
+	if err = g.h.s.DB.QueryRowContext(ctx, `SELECT source_root_id,source_thread_id FROM creation_drafts WHERE source_message_id=?`, parent).Scan(&root, &platform); err != nil {
+		return "", err
+	}
+	message := g.cards[id]
+	message.RootID, message.ThreadID = &root, &platform
+	g.cards[id] = message
+	return id, nil
+}
+
 func (g *managerGateway) UpdateCard(_ context.Context, id, card string) error {
 	g.updates++
 	if message, ok := g.cards[id]; ok {

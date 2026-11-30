@@ -17,7 +17,7 @@ import (
 // pulls another operator's directory history into its suggestions.
 func (m *Manager) selectionDirectories(ctx context.Context, n Native, creator string) (DirectoryService, error) {
 	dirs := m.directories(n)
-	rows, err := m.Store.DB.QueryContext(ctx, `SELECT directory FROM creation_drafts WHERE host_id=? AND app_id=? AND creator_id=? AND state='created' ORDER BY created_at_ms DESC,draft_id DESC LIMIT 20`, m.Config.Host.ID, m.Config.Feishu.AppID, creator)
+	rows, err := m.Store.DB.QueryContext(ctx, `SELECT directory FROM creation_drafts WHERE host_id=? AND app_id=? AND creator_id=? AND state='created' AND view<>'quick-wait' ORDER BY created_at_ms DESC,draft_id DESC LIMIT 20`, m.Config.Host.ID, m.Config.Feishu.AppID, creator)
 	if err != nil {
 		return dirs, err
 	}
@@ -160,10 +160,10 @@ func (m *Manager) rejectSelectionAction(ctx context.Context, a store.CreationAct
 	if body, ok := p.Form["creation_body"].(string); ok && utf8.RuneCountInString(strings.TrimSpace(body)) <= MaxTaskRunes {
 		d.Body = strings.TrimSpace(body)
 	}
-	if mode := textValue(p.Form, "creation_mode"); mode == "group" || mode == "topic" && m.Config.Creation.TopicsEnabled {
+	if mode := textValue(p.Form, "creation_mode"); d.ExistingTarget == "" && (mode == "group" || mode == "topic" && m.Config.Creation.TopicsEnabled) {
 		d.FollowMode = mode
 	}
-	if target, ok := p.Form["creation_target"].(string); ok && (target == "" || contains(m.Config.Creation.WorkgroupChatIDs, target)) {
+	if target, ok := p.Form["creation_target"].(string); ok && d.ExistingTarget == "" && (target == "" || contains(m.Config.Creation.WorkgroupChatIDs, target)) {
 		d.TargetChatID = target
 	}
 	// The inline form keeps independently valid edits when a different field

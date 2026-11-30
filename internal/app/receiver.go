@@ -84,12 +84,12 @@ func (r *Receiver) beginBound(ctx context.Context, b store.Binding, user string)
 }
 
 func (r *Receiver) actionBinding(ctx context.Context, chat, message string) (store.Binding, error) {
-	if b, err := r.Store.BindingByChat(ctx, r.Config.Host.ID, chat); err == nil {
+	if b, err := r.Store.BindingByMessage(ctx, r.Config.Host.ID, chat, message); err == nil {
 		return b, nil
 	} else if !errors.Is(err, sql.ErrNoRows) {
 		return b, err
 	}
-	return r.Store.BindingByMessage(ctx, r.Config.Host.ID, chat, message)
+	return r.Store.BindingByChat(ctx, r.Config.Host.ID, chat)
 }
 
 func (r *Receiver) Message(parent context.Context, e *im.P2MessageReceiveV1) error {
@@ -191,11 +191,15 @@ func (r *Receiver) Message(parent context.Context, e *im.P2MessageReceiveV1) err
 	}
 	bound := bindingErr == nil && chatType == "group"
 	sourceRoot, sourceThread := "", ""
-	if b.FollowMode == "topic" || ptr(msg.ThreadId) != "" {
-		sourceRoot, sourceThread = ptr(msg.RootId), ptr(msg.ThreadId)
-		if sourceRoot == "" && bound {
-			sourceRoot = b.RootMessageID
+	if b.FollowMode == "topic" {
+		sourceRoot, sourceThread = b.RootMessageID, ptr(msg.ThreadId)
+		if sourceThread == "" {
+			sourceThread = b.PlatformThreadID
 		}
+	} else if ptr(msg.RootId) != "" && ptr(msg.RootId) != ptr(msg.MessageId) && ptr(msg.ThreadId) != "" {
+		// Ordinary quoted group replies can carry a root ID. A platform
+		// thread ID identifies a real topic reply.
+		sourceRoot, sourceThread = ptr(msg.RootId), ptr(msg.ThreadId)
 	}
 	if bindingErr != nil && !errors.Is(bindingErr, sql.ErrNoRows) {
 		return bindingErr
@@ -227,10 +231,10 @@ func (r *Receiver) Message(parent context.Context, e *im.P2MessageReceiveV1) err
 		}
 	}
 	fields := strings.Fields(text)
-	explicitNew := len(fields) > 0 && fields[0] == "/new"
-	if !unsupported && (!hasResources || ptr(msg.MessageType) == "post") && r.Create != nil && (topics == 0 || explicitNew) {
-		handled, err := r.Create(ctx, creation.Inbound{MessageID: ptr(msg.MessageId), ChatID: ptr(msg.ChatId), ChatType: chatType, UserID: user, Text: text, Parts: content.Parts, RootID: ptr(msg.RootId), PlatformThreadID: ptr(msg.ThreadId), Bound: bound, Topic: b.FollowMode == "topic" || !bound && ptr(msg.ThreadId) != ""})
-		if errors.Is(err, creation.ErrTaskTooLong) || errors.Is(err, store.ErrAttachmentLimit) {
+	explicitCreation := len(fields) > 0 && (fields[0] == "/new" || fields[0] == creation.ThreadSessionCommand)
+	if !unsupported && (!hasResources || ptr(msg.MessageType) == "post") && r.Create != nil && (topics == 0 || explicitCreation || r.Config.Creation.QuickStartDirectory != "") {
+		handled, err := r.Create(ctx, creation.Inbound{MessageID: ptr(msg.MessageId), ChatID: ptr(msg.ChatId), ChatType: chatType, UserID: user, Text: text, Parts: content.Parts, RootID: sourceRoot, PlatformThreadID: sourceThread, Bound: bound, Topic: sourceRoot != "", Mentioned: chatType == "group" && !unmentionedGroup && !standalone})
+		if errors.Is(err, creation.ErrTaskTooLong) || errors.Is(err, store.ErrAttachmentLimit) || errors.Is(err, creation.ErrQuickStartDirectory) || errors.Is(err, creation.ErrTopicAlreadyBound) || errors.Is(err, creation.ErrTopicCreationDisabled) {
 			if r.Command == nil {
 				return nil
 			}
@@ -238,6 +242,15 @@ func (r *Receiver) Message(parent context.Context, e *im.P2MessageReceiveV1) err
 			if errors.Is(err, store.ErrAttachmentLimit) {
 				limits := r.Config.AttachmentLimits()
 				feedback.RouteFeedback = fmt.Sprintf("本条未创建任务：每批最多 %d 个附件、其中最多 %d 张图片。请减少附件后重新发送 /new。", limits.MaxResources, limits.MaxImages)
+			}
+			if errors.Is(err, creation.ErrQuickStartDirectory) {
+				feedback.RouteFeedback = "快速启动的工作目录不可用。可用 /new 选择工作目录。"
+			}
+			if errors.Is(err, creation.ErrTopicAlreadyBound) {
+				feedback.RouteFeedback = "当前话题已有独立会话，直接 @机器人 即可继续。"
+			}
+			if errors.Is(err, creation.ErrTopicCreationDisabled) {
+				feedback.RouteFeedback = "本部署尚未启用话题会话创建。"
 			}
 			if bound {
 				feedback.ThreadID = b.ThreadID
@@ -271,11 +284,15 @@ func (r *Receiver) Message(parent context.Context, e *im.P2MessageReceiveV1) err
 		return nil
 	}
 	scope := store.SubmissionScope{HostID: r.Config.Host.ID, AppID: r.Config.Feishu.AppID, ThreadID: b.ThreadID}
+	if b.FollowMode == "topic" {
+		// Dedicated topic sessions use their own binding for all deliveries.
+		sourceRoot, sourceThread = "", ""
+	}
 	if _, err := r.Store.SubmissionBinding(ctx, scope); err != nil {
 		return err
 	}
 	if r.Config.Attachments.Enabled {
-		in := store.AttachmentInput{Scope: scope, ChatID: b.ChatID, SenderID: user, MessageID: ptr(msg.MessageId), Body: text, IngressStartedNS: ingressStarted}
+		in := store.AttachmentInput{Scope: scope, ChatID: b.ChatID, SenderID: user, MessageID: ptr(msg.MessageId), Body: text, IngressStartedNS: ingressStarted, SourceRootID: sourceRoot, SourceThreadID: sourceThread}
 		for _, part := range content.Parts {
 			in.Parts = append(in.Parts, store.AttachmentPart{Kind: part.Type, Text: part.Text, ResourceKey: part.ResourceKey, Name: part.Name})
 		}
@@ -296,7 +313,7 @@ func (r *Receiver) Message(parent context.Context, e *im.P2MessageReceiveV1) err
 		}
 		return err
 	}
-	_, _, err = r.Store.ReceiveSubmissionInput(ctx, scope, store.Receipt{AppID: scope.AppID, MessageID: ptr(msg.MessageId), ThreadID: b.ThreadID, ChatID: b.ChatID, Body: text})
+	_, _, err = r.Store.ReceiveSubmissionInput(ctx, scope, store.Receipt{AppID: scope.AppID, MessageID: ptr(msg.MessageId), ThreadID: b.ThreadID, ChatID: b.ChatID, Body: text, SourceRootID: sourceRoot, SourceThreadID: sourceThread})
 	if err == nil {
 		// Replays wake recovery after a receipt committed just before disconnect.
 		r.wake(b.ThreadID)

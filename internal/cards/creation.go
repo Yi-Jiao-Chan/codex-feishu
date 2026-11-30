@@ -108,7 +108,7 @@ type CreationView struct {
 	WorkspaceMode, BaseBranch, WorktreeUnavailable                              string
 	Revision                                                                    int64
 	Images, Files                                                               int
-	TopicsEnabled                                                               bool
+	TopicsEnabled, ExistingTopic                                                bool
 	Workgroups                                                                  []CreationOption
 	Branches                                                                    []CreationOption
 	QuickChoices                                                                []CreationDirectoryChoice
@@ -471,6 +471,9 @@ func creationAttachmentElements(v CreationView, previewLimit int) []element {
 }
 
 func creationFollowPanel(v CreationView) element {
+	if v.ExistingTopic {
+		return creationText("跟进位置：当前话题", "normal")
+	}
 	if !v.TopicsEnabled || len(v.Workgroups) == 0 {
 		return creationText("跟进位置：新建专属群", "normal")
 	}

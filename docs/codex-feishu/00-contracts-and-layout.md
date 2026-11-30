@@ -43,7 +43,7 @@ Go 版本按所选 SDK 的最低要求确定并固定；SQLite 驱动优先纯 G
 | action_token / action_revision | 服务器生成的卡片动作授权与版本；防重复和旧状态操作 |
 | draft_id / create_intent_id | 创建流程的持久标识；重试从已完成步骤继续 |
 
-ThreadKey = `(host_id, thread_id)`。FollowTarget 只有两种：`group(chat_id)` 或 `topic(chat_id, root_message_id, thread_id_if_available)`。单个有效绑定只持有一种目标；换绑须明确操作并留记录，不自动把话题降级为主群。
+ThreadKey = `(host_id, thread_id)`。FollowTarget 只有两种：`group(chat_id)` 或 `topic(chat_id, root_message_id, thread_id_if_available)`。单个有效绑定只持有一种目标。同一 chat 可有一个群级会话及多个话题会话。没有独立绑定的话题可以复用群级会话，投递目标仍取该输入的来源话题。换绑须明确操作并留记录。
 
 操作者 ID 和通知目标统一使用该飞书应用下的 **open_id**。operator 可提交任务与管理目录规则；notify target 不自动获得执行权限。每个接收用户可以控制自己的通知策略。
 

@@ -130,7 +130,10 @@ func (s *Store) Bind(ctx context.Context, thread, chat string) error {
 	return err
 }
 
-type Receipt struct{ ID, AppID, MessageID, ThreadID, ChatID, Body, ClientID, QueueID, State, CardID, ActionToken, ReplyMessageID string }
+type Receipt struct {
+	ID, AppID, MessageID, ThreadID, ChatID, Body, ClientID, QueueID, State, CardID, ActionToken, ReplyMessageID string
+	SourceRootID, SourceThreadID                                                                                string
+}
 
 func (r Receipt) ReplyID() string {
 	if r.ReplyMessageID != "" {

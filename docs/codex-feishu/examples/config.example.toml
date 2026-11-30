@@ -66,6 +66,8 @@ entry_chat_ids = []
 workgroup_chat_ids = []
 allowed_roots = []
 common_directories = []
+# 可选。指向 allowed_roots 下可读可写的绝对路径时，部署所有者在新群或操作者在授权群首次普通 @ 可快速启动会话。
+quick_start_directory = ""
 topics_enabled = false
 # 0 使用 1800 秒；显式值范围为 300–86400 秒。
 draft_ttl_seconds = 0

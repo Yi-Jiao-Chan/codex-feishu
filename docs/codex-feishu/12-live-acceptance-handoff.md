@@ -2,6 +2,16 @@
 
 本页用于 M0 之后的候选部署验收，执行契约仍以 [Agent 配置指南](AGENT-SETUP.md) 和 [一期矩阵](11-integration-and-acceptance.md) 为准。它将需要用户查看 App / 飞书的操作合并，不能代替逐项取证。
 
+## 2026-11-30 群与话题会话快速启动（候选已部署）
+
+原用户服务已更新为 `865f73138c92+shared-sessions-c719fac36873`，数据库从 schema 37 升至 38。运行进程、稳定 CLI 与管理通道身份一致，原共享 Codex daemon、飞书连接和发现基线已核对。已配置独立的快速启动目录，沿用原入口群和工作群。历史绑定和操作对账仍为 pending。
+
+飞书客户端待验收，覆盖群和话题会话路由、原话题内投递、`/thread-session` 快速创建以及 `/new` 选目录创建。 [部署记录](../records/feishu-shared-session-deployment-2026-11-30.md)
+
+同日修复新群首次 @。部署所有者在未列入入口群或工作群的新群明确 @ 机器人时，可直接快速创建会话。修复构建 `865f73138c92+new-group-quick-start-559ec4dd1a9c` 已部署，两侧连接已核对，修复版客户端复验待完成。 [首次 @ 修复记录](../records/feishu-shared-session-deployment-2026-11-30.md#同日修复新群首次-)
+
+同日修复了引用消息开出的话题的投递，并取消正常快速启动的创建提示卡。候选 `865f73138c92+topic-delivery-quiet-start-81b01e5e7906` 已部署。两条待投递原答复均 confirmed，飞书接口核对均在原话题。用户在修复版飞书客户端初测未发现问题，逐项验收仍为 pending。 [话题投递修复记录](../records/feishu-shared-session-deployment-2026-11-30.md#同日修复引用消息话题投递和快速启动提示)
+
 ## 2026-11-25 文件预览按需缓存与流式下载（候选已部署）
 
 原用户服务已运行新构建，Codex 和飞书连接已核对。该构建支持 2 MiB 以内的交互预览和单文件 2 GiB 的流式下载。用户确认从飞书私聊打开这次的 Trace 查看器链接后，时间线可以正常查看，本次客户端验收为 pass。合成大文件本机传输通过，后续按用户要求取消飞书端下载验收。 [部署和验证记录](../records/lazy-file-preview-artifact-deployment-2026-11-25.md)

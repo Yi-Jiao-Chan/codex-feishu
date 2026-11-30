@@ -161,6 +161,16 @@ func normalizeCreation(creation config.CreationConfig) (config.CreationConfig, e
 		canonicalCommon = append(canonicalCommon, canonical)
 	}
 	creation.CommonDirectories = canonicalCommon
+	if creation.QuickStartDirectory != "" {
+		if !filepath.IsAbs(creation.QuickStartDirectory) {
+			return config.CreationConfig{}, errors.New("creation.quick_start_directory must be absolute")
+		}
+		canonical, err := rules.CanonicalDirectory(creation.QuickStartDirectory)
+		if err != nil {
+			return config.CreationConfig{}, errors.New("creation quick start directory unavailable")
+		}
+		creation.QuickStartDirectory = canonical
+	}
 	return creation, nil
 }
 
@@ -407,7 +417,7 @@ func (p Planner) Build(ctx context.Context, in Input, paths Paths) (Plan, error)
 	if followMode == "" {
 		followMode = "group"
 	}
-	plan.NextSteps = append(plan.NextSteps, fmt.Sprintf("creation: enabled=%t follow_mode=%s entry_chat_ids=%d workgroup_chat_ids=%d allowed_roots=%d common_directories=%d directory_search_depth=%d; creation scope is separate from discovery roots", creation.Enabled, followMode, len(creation.EntryChatIDs), len(creation.WorkgroupChatIDs), len(creation.AllowedRoots), len(creation.CommonDirectories), plan.Config.CreationDirectorySearchDepth()))
+	plan.NextSteps = append(plan.NextSteps, fmt.Sprintf("creation: enabled=%t follow_mode=%s entry_chat_ids=%d workgroup_chat_ids=%d allowed_roots=%d common_directories=%d directory_search_depth=%d quick_start_configured=%t; creation scope is separate from discovery roots", creation.Enabled, followMode, len(creation.EntryChatIDs), len(creation.WorkgroupChatIDs), len(creation.AllowedRoots), len(creation.CommonDirectories), plan.Config.CreationDirectorySearchDepth(), creation.QuickStartDirectory != ""))
 	if creation.Enabled && creation.TopicsEnabled {
 		plan.NextSteps = append(plan.NextSteps, "creation topics require independent real Feishu/App UI acceptance; this plan does not mark them ready")
 	}

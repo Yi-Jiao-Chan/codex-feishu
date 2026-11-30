@@ -22,6 +22,7 @@ func replyFollowAttempt(ctx context.Context, s *store.Store, g messages.MessageG
 	if target.FollowMode != "topic" {
 		return g.ReplyCard(ctx, parent, card, id)
 	}
+	boundTopic := false
 	if thread != "" {
 		b, err := s.Binding(ctx, host, thread)
 		if err != nil {
@@ -30,7 +31,8 @@ func replyFollowAttempt(ctx context.Context, s *store.Store, g messages.MessageG
 		if b.RepairRequired {
 			return "", store.ErrTargetRepair
 		}
-		if b.FollowMode != "topic" || b.ChatID != chat || b.RootMessageID != target.RootMessageID || target.PlatformThreadID != "" && b.PlatformThreadID != target.PlatformThreadID {
+		boundTopic = b.FollowMode == "topic"
+		if b.ChatID != chat || boundTopic && (b.RootMessageID != target.RootMessageID || target.PlatformThreadID != "" && b.PlatformThreadID != target.PlatformThreadID) {
 			return "", store.ErrConflict
 		}
 	}
@@ -41,7 +43,7 @@ func replyFollowAttempt(ctx context.Context, s *store.Store, g messages.MessageG
 	reader, _ := g.(messages.TopicRootReader)
 	rootBinding := store.Binding{HostID: host, ThreadID: thread, ChatID: chat, FollowMode: "topic", RootMessageID: target.RootMessageID, PlatformThreadID: target.PlatformThreadID}
 	if err := messages.VerifyTopicRoot(ctx, reader, rootBinding); err != nil {
-		if thread != "" && errors.Is(err, messages.ErrTopicRootGone) {
+		if boundTopic && errors.Is(err, messages.ErrTopicRootGone) {
 			if persistErr := s.MarkBindingRepair(ctx, host, thread, "topic_root_unavailable"); persistErr != nil {
 				return "", persistErr
 			}
@@ -55,15 +57,15 @@ func replyFollowAttempt(ctx context.Context, s *store.Store, g messages.MessageG
 	} else {
 		remote, err = gateway.ReplyTopicCard(ctx, parent, card, id)
 	}
-	if thread == "" && err == nil && platform != "" && target.PlatformThreadID != "" && platform != target.PlatformThreadID {
+	if !boundTopic && err == nil && platform != "" && target.PlatformThreadID != "" && platform != target.PlatformThreadID {
 		return "", store.ErrConflict
 	}
-	if thread != "" && feishu.TopicTargetRejected(err) {
+	if boundTopic && feishu.TopicTargetRejected(err) {
 		if persistErr := s.MarkBindingRepair(ctx, host, thread, "topic_target_rejected"); persistErr != nil {
 			return "", persistErr
 		}
 	}
-	if thread != "" && err == nil && remote != "" && platform != "" {
+	if boundTopic && err == nil && remote != "" && platform != "" {
 		if persistErr := s.RecordBindingPlatformThread(ctx, host, thread, platform); persistErr != nil {
 			if errors.Is(persistErr, store.ErrConflict) {
 				if markErr := s.MarkBindingRepair(ctx, host, thread, "topic_identity_conflict"); markErr != nil {

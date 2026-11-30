@@ -11,13 +11,17 @@ import (
 )
 
 type topicRootFixture struct {
-	root  feishu.CardMessage
-	err   error
-	calls int
+	root   feishu.CardMessage
+	parent feishu.CardMessage
+	err    error
+	calls  int
 }
 
-func (r *topicRootFixture) ReadCardMessage(context.Context, string) (feishu.CardMessage, error) {
+func (r *topicRootFixture) ReadCardMessage(_ context.Context, id string) (feishu.CardMessage, error) {
 	r.calls++
+	if r.parent.ID != "" && id == r.parent.ID {
+		return r.parent, nil
+	}
 	return r.root, r.err
 }
 func validTopicRoot() (store.Binding, feishu.CardMessage) {
@@ -67,7 +71,11 @@ func TestVerifyTopicRootRequiresLiveExactRootProof(t *testing.T) {
 			}
 			reader := &topicRootFixture{root: root}
 			err := VerifyTopicRoot(context.Background(), reader, b)
-			if !errors.Is(err, want) || reader.calls != 1 {
+			calls := 1
+			if variant == "child_parent" {
+				calls = 2
+			}
+			if !errors.Is(err, want) || reader.calls != calls {
 				t.Fatal(variant, err, want, reader.calls)
 			}
 		})
@@ -193,5 +201,35 @@ func TestTopicWriteWithoutRootReadCapabilityPausesBeforeClaim(t *testing.T) {
 	b, err := s.Binding(ctx, "host", "thread")
 	if err != nil || b.RepairRequired {
 		t.Fatal("missing capability marked repair", b, err)
+	}
+}
+
+func TestVerifyTopicRootAcceptsQuotedGroupMessageThatOpenedTopic(t *testing.T) {
+	for _, test := range []struct {
+		name, parentChat, parentThread string
+		hasKnownThread, valid          bool
+	}{
+		{"ordinary quoted group reply", "chat", "", true, true},
+		{"parent in other thread", "chat", "earlier-topic", true, true},
+		{"topic child", "chat", "platform", true, false},
+		{"foreign parent", "other-chat", "", true, false},
+		{"missing expected thread", "chat", "", false, false},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			b, root := validTopicRoot()
+			if !test.hasKnownThread {
+				b.PlatformThreadID = ""
+			}
+			parentID := "quoted-parent"
+			root.ParentID, root.RootID = &parentID, &parentID
+			parent := feishu.CardMessage{ID: parentID, ChatID: test.parentChat}
+			if test.parentThread != "" {
+				parent.ThreadID = &test.parentThread
+			}
+			err := VerifyTopicRoot(context.Background(), &topicRootFixture{root: root, parent: parent}, b)
+			if test.valid && err != nil || !test.valid && !errors.Is(err, ErrTopicRootIncomplete) {
+				t.Fatal("unexpected result", err)
+			}
+		})
 	}
 }

@@ -188,3 +188,123 @@ func TestCreationReceiverOversizedTaskHasFeedbackInItsOriginalTopic(t *testing.T
 		})
 	}
 }
+
+func TestReceiverQuickStartAndTopicsInSameGroup(t *testing.T) {
+	ctx := context.Background()
+	r, db := receiverFixture(t)
+	r.Config.Access.OwnerOpenID = "owner"
+	r.Config.Creation.Enabled = true
+	r.Config.Creation.TopicsEnabled = true
+	r.Config.Creation.WorkgroupChatIDs = []string{"chat", "other-chat"}
+	r.Config.Creation.QuickStartDirectory = t.TempDir()
+	r.Config.Creation.AllowedRoots = []string{r.Config.Creation.QuickStartDirectory}
+	m := &creation.Manager{Store: db, Config: r.Config}
+	r.Create = m.Receive
+	if _, err := db.DB.Exec(`INSERT INTO thread_observations(host_id,thread_id,origin,state) VALUES('host','dedicated-topic','new','eligible');
+	 INSERT INTO create_intents(intent_id,host_id,thread_id,owner_id,name,members_json,state,chat_id,created_at)
+	 VALUES ('topic-intent','host','dedicated-topic','owner','topic','[]','confirmed','chat',1);
+	 INSERT INTO bindings(host_id,thread_id,intent_id,chat_id,follow_mode,root_message_id,platform_thread_id)
+	 VALUES ('host','dedicated-topic','topic-intent','chat','topic','bound-root','bound-platform');`); err != nil {
+		t.Fatal(err)
+	}
+	send := func(chat, id, root, platform, content string) {
+		t.Helper()
+		ev := receiverMessage(t, chat, "ou_operator", id, "group", true)
+		ev.Event.Message.RootId, ev.Event.Message.ThreadId = &root, &platform
+		body, _ := json.Marshal(map[string]string{"text": "@_user_1 " + content})
+		wire := string(body)
+		ev.Event.Message.Content = &wire
+		if err := r.Message(ctx, ev); err != nil {
+			t.Fatal(err)
+		}
+	}
+	send("chat", "main-input", "", "", "group question")
+	send("chat", "topic-input", "bound-root", "bound-platform", "topic question")
+	send("chat", "fallback-input", "other-root", "other-platform", "group context from topic")
+	send("chat", "new-topic", "other-root", "other-platform", "/new independent task")
+	send("chat", "quick-topic", "quick-root", "quick-platform", "/thread-session")
+	send("chat", "existing-session-command", "bound-root", "bound-platform", "/thread-session")
+	send("unlisted", "out-of-scope", "", "", "unauthorized group")
+	for source, want := range map[string]string{"main-input": "thread", "topic-input": "dedicated-topic", "fallback-input": "thread"} {
+		var thread string
+		if err := db.DB.QueryRow(`SELECT thread_id FROM m0_receipts WHERE message_id=?`, source).Scan(&thread); err != nil || thread != want {
+			t.Fatalf("unexpected session for %s: got %s, want %s (%v)", source, thread, want, err)
+		}
+	}
+	var target string
+	if err := db.DB.QueryRow(`SELECT existing_target FROM creation_drafts WHERE source_message_id='new-topic' AND state='draft'`).Scan(&target); err != nil || target != "topic" {
+		t.Fatal("explicit /new did not create a fixed-target directory draft", err)
+	}
+	root, platform, err := db.InputSourceTopic(ctx, "host", "thread", "fallback-input")
+	if err != nil || root != "other-root" || platform != "other-platform" {
+		t.Fatal("fallback lost its topic", root, platform, err)
+	}
+	if _, err := db.DB.Exec(`INSERT INTO thread_observations(host_id,thread_id,origin,state) VALUES('host','other-topic','new','eligible');
+	 INSERT INTO create_intents(intent_id,host_id,thread_id,owner_id,name,members_json,state,chat_id,created_at)
+	 VALUES ('other-intent','host','other-topic','owner','topic','[]','confirmed','other-chat',1);
+	 INSERT INTO bindings(host_id,thread_id,intent_id,chat_id,follow_mode,root_message_id,platform_thread_id)
+	 VALUES ('host','other-topic','other-intent','other-chat','topic','existing-root','existing-platform');`); err != nil {
+		t.Fatal(err)
+	}
+	send("other-chat", "cold-topic", "cold-root", "cold-platform", "quick topic question")
+	send("other-chat", "first-group-input", "", "", "quick group question")
+	for source, mode := range map[string]string{"cold-topic": "topic", "first-group-input": "group", "quick-topic": "topic"} {
+		var target string
+		err := db.DB.QueryRow(`SELECT w.follow_mode FROM creation_workflows w JOIN creation_drafts d ON d.draft_id=w.draft_id WHERE d.source_message_id=?`, source).Scan(&target)
+		if err != nil || target != mode {
+			t.Fatalf("quick start for %s: got %q, want %q (%v)", source, target, mode, err)
+		}
+	}
+	var wrong int
+	if err := db.DB.QueryRow(`SELECT COUNT(*) FROM creation_drafts WHERE source_message_id IN ('out-of-scope','existing-session-command')`).Scan(&wrong); err != nil || wrong != 0 {
+		t.Fatalf("unauthorized or already-bound topic created a draft: %d %v", wrong, err)
+	}
+}
+
+func TestReceiverOwnerMentionQuickStartsInUnlistedGroup(t *testing.T) {
+	ctx := context.Background()
+	r, db := receiverFixture(t)
+	r.Config.Access.OwnerOpenID = "ou_owner"
+	r.Config.Access.OperatorOpenIDs = append(r.Config.Access.OperatorOpenIDs, "ou_owner")
+	r.Config.Creation.Enabled = true
+	r.Config.Creation.QuickStartDirectory = t.TempDir()
+	r.Config.Creation.AllowedRoots = []string{r.Config.Creation.QuickStartDirectory}
+	manager := &creation.Manager{Store: db, Config: r.Config}
+	r.Create = manager.Receive
+	var feedback []string
+	r.Command = func(_ context.Context, in InboundCommand) error {
+		feedback = append(feedback, in.MessageID)
+		return nil
+	}
+	for _, in := range []struct {
+		id, user, body string
+		mentioned      bool
+	}{
+		{"unlisted-operator", "ou_operator", "@_user_1 question", true},
+		{"owner-no-mention", "ou_owner", "question", false},
+		{"owner-new-command", "ou_owner", "@_user_1 /new task", true},
+		{"owner-first-mention", "ou_owner", "@_user_1 question", true},
+	} {
+		event := receiverMessage(t, "new-unlisted-group", in.user, in.id, "group", in.mentioned)
+		raw, _ := json.Marshal(map[string]string{"text": in.body})
+		body := string(raw)
+		event.Event.Message.Content = &body
+		if err := r.Message(ctx, event); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var source, mode string
+	err := db.DB.QueryRow(`SELECT d.source_message_id,i.follow_mode FROM creation_workflows i JOIN creation_drafts d USING(draft_id)`).Scan(&source, &mode)
+	if err != nil || source != "owner-first-mention" || mode != "group" {
+		t.Fatal("first owner mention did not claim the new group session", source, mode, err)
+	}
+	var drafts int
+	if err := db.DB.QueryRow(`SELECT COUNT(*) FROM creation_drafts`).Scan(&drafts); err != nil || drafts != 1 {
+		t.Fatal("an unmentioned or out-of-scope input admitted creation", drafts, err)
+	}
+	for _, id := range feedback {
+		if id == source {
+			t.Fatal("successful quick start also sent the instruction help")
+		}
+	}
+}

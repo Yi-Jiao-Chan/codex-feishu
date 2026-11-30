@@ -58,18 +58,36 @@ func (s *Store) BindFollowTarget(ctx context.Context, b Binding) error {
 // both platform identities are known they must agree. An exact root can prove
 // a new platform thread before the first reply response has recorded its ID.
 func (s *Store) BindingByTarget(ctx context.Context, host, chat, root, platformThread string) (Binding, error) {
-	group, err := s.BindingByChat(ctx, host, chat)
-	if err == nil {
-		return group, nil
-	}
+	b, err := s.BindingByTopic(ctx, host, chat, root, platformThread)
 	if !errors.Is(err, sql.ErrNoRows) {
-		return Binding{}, err
+		return b, err
 	}
+	return s.BindingByChat(ctx, host, chat)
+}
+
+func (s *Store) BindingByTopic(ctx context.Context, host, chat, root, platformThread string) (Binding, error) {
 	if root == "" && platformThread == "" {
 		return Binding{}, sql.ErrNoRows
 	}
+	rows, err := s.DB.QueryContext(ctx, `SELECT `+bindingColumns+` FROM bindings WHERE host_id=? AND chat_id=? AND follow_mode='topic' AND ((?<>'' AND root_message_id=?) OR (?<>'' AND platform_thread_id=?))`, host, chat, root, root, platformThread, platformThread)
+	if err != nil {
+		return Binding{}, err
+	}
+	defer rows.Close()
 	var b Binding
-	err = scanBinding(s.DB.QueryRowContext(ctx, `SELECT `+bindingColumns+` FROM bindings WHERE host_id=? AND chat_id=? AND follow_mode='topic' AND (?='' OR root_message_id=?) AND (?='' OR platform_thread_id=? OR (platform_thread_id='' AND root_message_id=? AND ?!=''))`, host, chat, root, root, platformThread, platformThread, root, root), &b)
+	if !rows.Next() {
+		if err := rows.Err(); err != nil {
+			return b, err
+		}
+		return b, sql.ErrNoRows
+	}
+	if err := scanBinding(rows, &b); err != nil {
+		return b, err
+	}
+	if rows.Next() || root != "" && b.RootMessageID != root || platformThread != "" && b.PlatformThreadID != "" && b.PlatformThreadID != platformThread {
+		return Binding{}, ErrConflict
+	}
+	err = rows.Err()
 	return b, err
 }
 
