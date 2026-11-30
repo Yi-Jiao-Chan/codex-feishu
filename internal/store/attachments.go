@@ -62,8 +62,8 @@ type AttachmentBatch struct {
 }
 
 type AttachmentInput struct {
-	Scope                             SubmissionScope
-	ChatID, SenderID, MessageID, Body string
+	Scope                                                           SubmissionScope
+	ChatID, SenderID, MessageID, Body, SourceRootID, SourceThreadID string
 	// ExpectedBatch freezes the draft observed before processing an instruction.
 	// A concurrent button that seals it makes this instruction stale.
 	ExpectedBatch    string
@@ -147,7 +147,9 @@ func (s *Store) ReceiveAttachmentInput(ctx context.Context, in AttachmentInput, 
 		return AttachmentBatch{}, false, ErrConflict
 	}
 	var seen int
-	if err := tx.QueryRowContext(ctx, `SELECT (SELECT COUNT(*) FROM m0_receipts WHERE app_id=? AND message_id=?)+(SELECT COUNT(*) FROM command_replies WHERE app_id=? AND message_id=?)`, in.Scope.AppID, in.MessageID, in.Scope.AppID, in.MessageID).Scan(&seen); err != nil {
+	if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM m0_receipts WHERE app_id=? AND message_id=?)
+	 OR EXISTS(SELECT 1 FROM command_replies WHERE app_id=? AND message_id=?) OR `+creationSourceExists,
+		in.Scope.AppID, in.MessageID, in.Scope.AppID, in.MessageID, in.Scope.HostID, in.Scope.AppID, in.MessageID).Scan(&seen); err != nil {
 		return AttachmentBatch{}, false, err
 	}
 	if seen != 0 {
@@ -198,6 +200,9 @@ func (s *Store) ReceiveAttachmentInput(ctx context.Context, in AttachmentInput, 
 		if err != nil {
 			return b, false, err
 		}
+		if err = recordInputSourceTopicTx(ctx, tx, r.ID, in.SourceRootID, in.SourceThreadID); err != nil {
+			return b, false, err
+		}
 		if err = stageWorktreeRestoreGrantTx(ctx, tx, in.Scope, r.ID); err != nil {
 			return b, false, err
 		}
@@ -233,6 +238,9 @@ func (s *Store) ReceiveAttachmentInput(ctx context.Context, in AttachmentInput, 
 	}
 	r, fresh, err := claimInputTx(ctx, tx, in.Scope, chat, in.MessageID, in.Body, "draft")
 	if err != nil || !fresh {
+		return b, false, err
+	}
+	if err = recordInputSourceTopicTx(ctx, tx, r.ID, in.SourceRootID, in.SourceThreadID); err != nil {
 		return b, false, err
 	}
 	if err = stageWorktreeRestoreGrantTx(ctx, tx, in.Scope, r.ID); err != nil {

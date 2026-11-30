@@ -45,13 +45,18 @@ type Gateway interface {
 type Inbound struct {
 	MessageID, ChatID, ChatType, UserID, Text, RootID, PlatformThreadID string
 	Parts                                                               []feishu.InboundPart
-	Bound                                                               bool
-	Topic                                                               bool
+	Bound, Topic, Mentioned                                             bool
 }
 
 const MaxTaskRunes = 4000
+const ThreadSessionCommand = "/thread-session"
+
+const emptyTopicStartPrompt = "请只回复：话题会话已就绪。"
 
 var ErrTaskTooLong = errors.New("creation task exceeds supported text length")
+var ErrQuickStartDirectory = errors.New("quick start directory is unavailable")
+var ErrTopicAlreadyBound = errors.New("this topic already has its own session")
+var ErrTopicCreationDisabled = errors.New("topic session creation is disabled")
 var ErrAttachmentsDisabled = errors.New("creation attachments are disabled")
 var errCreationProtocol = errors.New("native thread creation is unavailable on this connection")
 
@@ -73,6 +78,7 @@ type Manager struct {
 	Gateway              Gateway
 	Native               func() Native
 	Activate             func(string)
+	Wake                 func(string)
 	Now                  func() time.Time
 	Notice               func(string)
 	mu                   sync.Mutex
@@ -113,26 +119,43 @@ func (m *Manager) directories(n Native) DirectoryService {
 }
 func textValue(values map[string]any, key string) string { v, _ := values[key].(string); return v }
 
-// Receive handles only explicit /new or a permitted unbound text entrance.
-// All other slash commands retain their original management routing.
+// Receive records explicit /new drafts and authorized unbound messages.
+// It claims quick starts locally. The creation worker owns remote writes.
 func (m *Manager) Receive(ctx context.Context, in Inbound) (bool, error) {
 	if !m.Config.Creation.Enabled || !m.Config.Operator(in.UserID) {
 		return false, nil
 	}
 	text := strings.TrimSpace(in.Text)
 	fields := strings.Fields(text)
-	explicit := len(fields) > 0 && fields[0] == "/new"
-	if strings.HasPrefix(text, "/") && !explicit {
+	command := ""
+	if len(fields) > 0 && strings.HasPrefix(fields[0], "/") {
+		command = fields[0]
+	}
+	if command != "" && command != "/new" && command != ThreadSessionCommand || in.Bound && command == "" {
 		return false, nil
 	}
-	if in.Bound && !explicit {
+	allowedEntry := contains(m.Config.Creation.EntryChatIDs, in.ChatID)
+	allowedWorkgroup := contains(m.Config.Creation.WorkgroupChatIDs, in.ChatID)
+	currentTopic := in.ChatType == "group" && in.Topic && in.RootID != "" && in.PlatformThreadID != ""
+	direct := command == ThreadSessionCommand
+	ownerQuick := in.Mentioned && m.isOwner(in.UserID) && command != "/new"
+	quick := direct || in.ChatType == "group" && command == "" && m.Config.Creation.QuickStartDirectory != "" && (allowedEntry || allowedWorkgroup || ownerQuick)
+	if direct && !currentTopic {
 		return false, nil
 	}
-	if in.ChatType != "p2p" && (in.ChatType != "group" || !in.Bound && !contains(m.Config.Creation.EntryChatIDs, in.ChatID)) {
+	if in.ChatType != "p2p" && (in.ChatType != "group" || !in.Bound && !allowedEntry && !(ownerQuick && quick) && !(allowedWorkgroup && (quick || currentTopic && m.Config.Creation.TopicsEnabled))) {
 		return false, nil
 	}
-	if explicit {
-		text = strings.TrimSpace(strings.TrimPrefix(text, "/new"))
+	if direct {
+		if handled, err := m.Store.HasCreationSource(ctx, m.Config.Host.ID, m.Config.Feishu.AppID, in.MessageID); err != nil || handled {
+			return handled, err
+		}
+	}
+	if quick && currentTopic && !m.Config.Creation.TopicsEnabled {
+		return true, ErrTopicCreationDisabled
+	}
+	if command != "" {
+		text = strings.TrimSpace(strings.TrimPrefix(text, command))
 	}
 	if utf8.RuneCountInString(text) > MaxTaskRunes {
 		return true, ErrTaskTooLong
@@ -162,8 +185,44 @@ func (m *Manager) Receive(ctx context.Context, in Inbound) (bool, error) {
 	if in.Topic {
 		d.SourceRootID, d.SourceThreadID = in.RootID, in.PlatformThreadID
 	}
+	if currentTopic && m.Config.Creation.TopicsEnabled {
+		switch {
+		case quick && !direct:
+			d.ExistingTarget, d.FollowMode, d.TargetChatID = "topic", "topic", in.ChatID
+		case direct || command == "/new":
+			_, err := m.Store.BindingByTopic(ctx, d.HostID, in.ChatID, in.RootID, in.PlatformThreadID)
+			switch {
+			case errors.Is(err, sql.ErrNoRows):
+				d.ExistingTarget, d.FollowMode, d.TargetChatID = "topic", "topic", in.ChatID
+				d.WorkspaceMode = "local"
+			case err != nil:
+				return true, err
+			case direct:
+				return true, ErrTopicAlreadyBound
+			}
+		}
+	}
+	if quick {
+		if m.Config.Creation.QuickStartDirectory == "" {
+			return true, ErrQuickStartDirectory
+		}
+		choice, err := m.directories(nil).Validate(ctx, m.Config.Creation.QuickStartDirectory, "")
+		if err != nil {
+			return true, ErrQuickStartDirectory
+		}
+		if d.ExistingTarget == "" {
+			d.ExistingTarget, d.FollowMode, d.TargetChatID = "group", "group", in.ChatID
+		}
+		d.Directory, d.WorkspaceMode = choice.Path, "local"
+		if err := m.Store.ReceiveQuickStart(ctx, d, m.creationIntent(d), emptyTopicStartPrompt); err != nil {
+			return true, err
+		}
+		m.signalWork()
+		m.signalUI()
+		return true, nil
+	}
 	var recent string
-	err := m.Store.DB.QueryRowContext(ctx, `SELECT directory FROM creation_drafts WHERE host_id=? AND app_id=? AND creator_id=? AND state='created' ORDER BY created_at_ms DESC LIMIT 1`, d.HostID, d.AppID, d.CreatorID).Scan(&recent)
+	err := m.Store.DB.QueryRowContext(ctx, `SELECT directory FROM creation_drafts WHERE host_id=? AND app_id=? AND creator_id=? AND state='created' AND view<>'quick-wait' ORDER BY created_at_ms DESC LIMIT 1`, d.HostID, d.AppID, d.CreatorID).Scan(&recent)
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return true, err
 	}
@@ -177,6 +236,17 @@ func (m *Manager) Receive(ctx context.Context, in Inbound) (bool, error) {
 		m.signalUI()
 	}
 	return true, err
+}
+
+func (m *Manager) creationIntent(d store.CreationDraft) store.CreationIntent {
+	name := []rune(d.Body)
+	if len(name) == 0 {
+		name = []rune("当前话题")
+	}
+	if len(name) > 40 {
+		name = name[:40]
+	}
+	return store.CreationIntent{OwnerID: m.Config.Access.OwnerOpenID, Name: bindings.WithRobotPrefix(string(name)), Members: append([]string{m.Config.Access.OwnerOpenID, d.CreatorID}, m.Config.Groups.AdditionalMemberOpenIDs...)}
 }
 
 func (m *Manager) validateAttachments(resources []store.CreationAttachment) error {
@@ -318,7 +388,39 @@ func (m *Manager) tickWorkflows(ctx context.Context) error {
 		}
 		m.signalUI()
 	}
+	followers, err := m.Store.QuickStartFollowers(ctx, m.Config.Host.ID, m.Config.Feishu.AppID)
+	if err != nil {
+		return err
+	}
+	for _, d := range followers {
+		if !m.Config.Operator(d.CreatorID) {
+			continue
+		}
+		if d.ExistingTarget == "topic" {
+			if !m.Config.Creation.TopicsEnabled || !m.creationTopicAuthorized(ctx, d) {
+				continue
+			}
+		} else if !m.quickStartChat(d.SourceChatID, d.CreatorID) {
+			continue
+		}
+		thread, err := m.Store.MaterializeQuickStartFollower(ctx, d)
+		if err != nil {
+			m.notice("creation.reconciliation_pending")
+			continue
+		}
+		if m.Wake != nil {
+			m.Wake(thread)
+		}
+	}
 	return nil
+}
+
+func (m *Manager) isOwner(user string) bool {
+	return user != "" && user == m.Config.Access.OwnerOpenID
+}
+
+func (m *Manager) quickStartChat(chat, user string) bool {
+	return m.isOwner(user) || contains(m.Config.Creation.EntryChatIDs, chat) || contains(m.Config.Creation.WorkgroupChatIDs, chat)
 }
 
 func (m *Manager) tickUI(ctx context.Context) error {
@@ -396,6 +498,9 @@ func (m *Manager) tickUI(ctx context.Context) error {
 }
 
 func actionError(err error) string {
+	if errors.Is(err, store.ErrCreationTargetClaimed) {
+		return "target-claimed"
+	}
 	if errors.Is(err, errCreationProtocol) {
 		return "creation-protocol"
 	}
@@ -477,11 +582,13 @@ func (m *Manager) applyAction(ctx context.Context, n Native, a store.CreationAct
 	if body, ok := p.Form["creation_body"].(string); ok {
 		d.Body = strings.TrimSpace(body)
 	}
-	if mode := textValue(p.Form, "creation_mode"); mode != "" {
-		d.FollowMode = mode
-	}
-	if target, ok := p.Form["creation_target"].(string); ok {
-		d.TargetChatID = target
+	if d.ExistingTarget == "" {
+		if mode := textValue(p.Form, "creation_mode"); mode != "" {
+			d.FollowMode = mode
+		}
+		if target, ok := p.Form["creation_target"].(string); ok {
+			d.TargetChatID = target
+		}
 	}
 	if err := applyWorkspaceForm(&d, p.Form); err != nil {
 		return err
@@ -705,18 +812,14 @@ func (m *Manager) applyAction(ctx context.Context, n Native, a store.CreationAct
 		}
 		d.Directory, d.ProjectID = choice.Path, choice.ProjectID
 		if d.FollowMode == "topic" {
-			if !contains(m.Config.Creation.WorkgroupChatIDs, d.TargetChatID) {
+			if !m.creationTopicAuthorized(ctx, d) {
 				return errors.New("creation requires an authorized workgroup")
 			}
 			if err = m.verifyTarget(ctx, d.TargetChatID, d.CreatorID, false); err != nil {
 				return err
 			}
 		}
-		name := []rune(d.Body)
-		if len(name) > 40 {
-			name = name[:40]
-		}
-		i := store.CreationIntent{OwnerID: m.Config.Access.OwnerOpenID, Name: bindings.WithRobotPrefix(string(name)), Members: append([]string{m.Config.Access.OwnerOpenID, d.CreatorID}, m.Config.Groups.AdditionalMemberOpenIDs...)}
+		i := m.creationIntent(d)
 		if d.WorkspaceMode == "worktree" {
 			if d.BaseBranch == "" {
 				_, d.BaseBranch, err = worktreeBranches(ctx, d.Directory, "", m.Config.Creation.AllowedRoots)
@@ -747,7 +850,7 @@ func (m *Manager) verifyTarget(ctx context.Context, chat, creator string, owned 
 	if err != nil {
 		return err
 	}
-	if info.ChatMode != "group" || owned && info.OwnerID != m.Config.Access.OwnerOpenID {
+	if info.ChatMode != "group" && (owned || info.ChatMode != "topic") || owned && info.OwnerID != m.Config.Access.OwnerOpenID {
 		return errors.New("creation target identity mismatch")
 	}
 	members, err := m.Gateway.MemberIDs(ctx, chat)
@@ -758,6 +861,20 @@ func (m *Manager) verifyTarget(ctx context.Context, chat, creator string, owned 
 		return errors.New("creation target user membership unavailable")
 	}
 	return nil
+}
+
+func (m *Manager) creationTopicAuthorized(ctx context.Context, d store.CreationDraft) bool {
+	if contains(m.Config.Creation.WorkgroupChatIDs, d.TargetChatID) {
+		return true
+	}
+	if d.ExistingTarget != "topic" || d.SourceChatID != d.TargetChatID {
+		return false
+	}
+	if d.IsQuickStart() && m.isOwner(d.CreatorID) || contains(m.Config.Creation.EntryChatIDs, d.TargetChatID) {
+		return true
+	}
+	b, err := m.Store.BindingByChat(ctx, d.HostID, d.TargetChatID)
+	return err == nil && !b.RepairRequired
 }
 
 type groupRequest struct {
@@ -801,7 +918,10 @@ func (m *Manager) advance(ctx context.Context, n Native, d store.CreationDraft) 
 		}
 	}
 	cwd := i.ExecutionDirectory()
-	if i.FollowMode == "topic" && (!m.Config.Creation.TopicsEnabled || !contains(m.Config.Creation.WorkgroupChatIDs, i.TargetChatID)) {
+	if d.ExistingTarget == "group" && !m.quickStartChat(i.ChatID, i.CreatorID) {
+		return store.ErrIneligible
+	}
+	if i.FollowMode == "topic" && (!m.Config.Creation.TopicsEnabled || !m.creationTopicAuthorized(ctx, d)) {
 		return store.ErrConflict
 	}
 	chat := i.ChatID
@@ -846,7 +966,7 @@ func (m *Manager) advance(ctx context.Context, n Native, d store.CreationDraft) 
 	if i.FollowMode == "topic" {
 		chat = i.TargetChatID
 	}
-	if err = m.verifyTarget(ctx, chat, i.CreatorID, i.FollowMode == "group"); err != nil {
+	if err = m.verifyTarget(ctx, chat, i.CreatorID, i.FollowMode == "group" && d.ExistingTarget == ""); err != nil {
 		return m.Store.SetCreationError(ctx, d.ID, "target-membership")
 	}
 	if i.RootMessageID == "" {
@@ -882,6 +1002,9 @@ func (m *Manager) advance(ctx context.Context, n Native, d store.CreationDraft) 
 		if a.State == "confirmed" {
 			i.NativeThreadID = a.RemoteID
 		} else {
+			if nativeCreationUnavailable(n) {
+				return m.Store.SetCreationError(ctx, d.ID, actionError(errCreationProtocol))
+			}
 			if i.WorkspaceMode == "worktree" && !i.ManagedWorktreePublication() {
 				legacy, err := legacyWorktreePath(m.Config.Storage.DatabaseFile, i.DraftID)
 				if err != nil || i.WorktreePath != legacy {
@@ -1294,10 +1417,10 @@ func (m *Manager) entryCard(ctx context.Context, n Native, d store.CreationDraft
 	if ready, err := m.resolveEntry(ctx, d.ID); err != nil || !ready {
 		return err
 	}
-	if d.CardRevision >= d.Revision {
+	if d.CardRevision >= d.Revision || d.IsQuickStart() && d.CardID == "" && (d.ErrorCode == "" || d.ErrorCode == "input-collecting") {
 		return nil
 	}
-	v := cards.CreationView{State: d.State, Error: creationErrorText(d.ErrorCode), Host: d.HostID, Body: d.Body, Directory: d.Directory, ProjectLabel: "独立目录", FollowMode: d.FollowMode, TargetChatID: d.TargetChatID, Token: d.Token, Revision: d.Revision, TopicsEnabled: m.Config.Creation.TopicsEnabled, WorkspaceMode: d.WorkspaceMode, BaseBranch: d.BaseBranch}
+	v := cards.CreationView{State: d.State, Error: creationErrorText(d.ErrorCode), Host: d.HostID, Body: d.Body, Directory: d.Directory, ProjectLabel: "独立目录", FollowMode: d.FollowMode, TargetChatID: d.TargetChatID, Token: d.Token, Revision: d.Revision, TopicsEnabled: m.Config.Creation.TopicsEnabled, ExistingTopic: d.ExistingTarget == "topic", WorkspaceMode: d.WorkspaceMode, BaseBranch: d.BaseBranch}
 	v.Paths = displaypath.UserHome()
 	for _, part := range d.Attachments {
 		if part.Kind == "image" {
@@ -1437,6 +1560,9 @@ func (m *Manager) workgroupOptions(ctx context.Context, v *cards.CreationView) {
 }
 
 func creationErrorText(code string) string {
+	if code == "target-claimed" {
+		return "这个话题已有会话或正在创建。请回到话题继续发送消息。"
+	}
 	switch code {
 	case "creation-protocol":
 		return "飞书桥已检测到新建会话协议不兼容，当前无法提交。"

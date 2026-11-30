@@ -197,3 +197,52 @@ INSERT INTO create_intents(intent_id,host_id,thread_id,owner_id,name,members_jso
 		t.Fatal("workgroup topics crossed", g.parents)
 	}
 }
+
+type sharedGroupTopicGateway struct {
+	*topicGateway
+}
+
+func (g sharedGroupTopicGateway) ReadCardMessage(_ context.Context, id string) (feishu.CardMessage, error) {
+	parentID, platform := "quoted-group-message", "original-platform"
+	if id == parentID {
+		return feishu.CardMessage{ID: id, ChatID: "chat"}, nil
+	}
+	return feishu.CardMessage{ID: id, ChatID: "chat", ParentID: &parentID, RootID: &parentID, ThreadID: &platform, Deleted: &g.rootDeleted}, nil
+}
+
+func TestGroupSessionRepliesToTheInitiatingTopic(t *testing.T) {
+	ctx := context.Background()
+	s, _, _ := outboundFixture(t, "final")
+	scope := store.SubmissionScope{HostID: "host", AppID: "app", ThreadID: "thread"}
+	if _, _, err := s.ReceiveSubmissionInput(ctx, scope, store.Receipt{
+		AppID: "app", ThreadID: "thread", ChatID: "chat", MessageID: "original-input", Body: "question",
+		SourceRootID: "original-topic", SourceThreadID: "original-platform",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	g := sharedGroupTopicGateway{topicGateway: &topicGateway{outboundGateway: &outboundGateway{s: s, t: t}, rootDeleted: true}}
+	o := Outbound{Store: s, Gateway: g}
+	if _, err := o.DispatchOne(ctx, "host", "thread", 1000); !errors.Is(err, ErrTopicRootGone) || len(g.calls) != 0 {
+		t.Fatal("deleted topic sent a reply or fell back to the main chat", err, g.calls)
+	}
+	b, err := s.BindingByChat(ctx, "host", "chat")
+	if err != nil || b.RepairRequired || b.FollowMode == "topic" {
+		t.Fatal("the missing topic invalidated the group session", b, err)
+	}
+	main := store.Mirror{Key: "group-document", TurnID: "group-turn", Kind: "final", Terminal: true, ParentMessageID: "group-input", Card: `{"body":"group result"}`}
+	if err := s.StageMirrors(ctx, "host", "thread", []store.Mirror{main}, store.Watermark{ObservedAtMS: 1100}); err != nil {
+		t.Fatal(err)
+	}
+	if result, err := o.DispatchOne(ctx, "host", "thread", 1500); err != nil || result.Key != main.Key {
+		t.Fatal("the unavailable topic blocked delivery to the group chat", result, err)
+	}
+	g.rootDeleted = false
+	result, err := o.DispatchOne(ctx, "host", "thread", 2000)
+	if err != nil || result.State != "confirmed" || len(g.parents) != 1 || g.parents[0] != "original-topic" {
+		t.Fatal("group turn did not reply in the original topic", result, g.parents, err)
+	}
+	a, err := s.MirrorAttempt(ctx, result.AttemptID)
+	if err != nil || a.RootMessageID != "original-topic" || a.PlatformThreadID != "original-platform" {
+		t.Fatal("outbound target was not frozen to the original topic", a, err)
+	}
+}

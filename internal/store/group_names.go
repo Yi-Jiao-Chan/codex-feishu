@@ -51,6 +51,8 @@ func (s *Store) StageGroupNameRequest(ctx context.Context, scope GroupNameScope,
 	SELECT ?,?,'ready',?,? FROM bindings b JOIN deployment d USING(host_id)
 	WHERE b.host_id=? AND b.thread_id=? AND b.chat_id=? AND b.intent_id=? AND d.app_id=?
 	AND b.follow_mode='group' AND b.root_message_id=? AND b.platform_thread_id=? AND b.repair_required=? AND b.repair_reason=?
+	AND NOT EXISTS(SELECT 1 FROM creation_target_claims c JOIN creation_workflows w ON w.draft_id=c.draft_id
+	  WHERE c.host_id=b.host_id AND c.chat_id=b.chat_id AND c.root_message_id='' AND w.intent_id=b.intent_id)
 	ON CONFLICT(key) DO UPDATE SET state='ready',remote_id=excluded.remote_id,created_at=excluded.created_at
 	WHERE m0_operations.kind=excluded.kind`, groupNamePrefix(scope)+"request", GroupNameRequestKind, r.encoded, nowMS,
 		b.HostID, b.ThreadID, b.ChatID, b.IntentID, scope.AppID, b.RootMessageID, b.PlatformThreadID, b.RepairRequired, b.RepairReason)
@@ -76,7 +78,10 @@ func (s *Store) PendingGroupNameRequests(ctx context.Context, host, app, owner s
 	}
 	defer tx.Rollback()
 	rows, err := tx.QueryContext(ctx, `SELECT `+bindingColumns+` FROM bindings WHERE host_id=? AND follow_mode='group'
-	AND EXISTS(SELECT 1 FROM deployment d WHERE d.host_id=bindings.host_id AND d.app_id=?) ORDER BY thread_id`, host, app)
+	AND EXISTS(SELECT 1 FROM deployment d WHERE d.host_id=bindings.host_id AND d.app_id=?)
+	AND NOT EXISTS(SELECT 1 FROM creation_target_claims c JOIN creation_workflows w ON w.draft_id=c.draft_id
+	  WHERE c.host_id=bindings.host_id AND c.chat_id=bindings.chat_id AND c.root_message_id='' AND w.intent_id=bindings.intent_id)
+	ORDER BY thread_id`, host, app)
 	if err != nil {
 		return nil, err
 	}

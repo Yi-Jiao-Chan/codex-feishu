@@ -41,7 +41,7 @@
 
 此可选能力依赖已发布的 `im:message.group_msg`，与附件开关独立；只有 @ 收消息权限的部署继续使用原入口，不自动申请或扩大权限。doctor 通过独立的 `receive_one_to_one_group_without_mention` 能力报告授权状态，群信息、成员及机器人在群权限沿用既有必需项；权限通过不代表真实免 @ 已验收。平台说明见[接收消息](https://open.feishu.cn/document/server-docs/im-v1/message/events/receive.md)、[群人数](https://open.feishu.cn/document/uAjLw4CM/ukTMukTMukTM/reference/im-v1/chat/get.md)和[成员列表](https://open.feishu.cn/document/uAjLw4CM/ukTMukTMukTM/reference/im-v1/chat-members/get.md)。
 
-普通消息默认路由到当前有效绑定；命令由命令解析器处理。Channel allowlist 随有效绑定更新；二期入口群/工作群来自 creation.workgroup_chat_ids。未绑定入口群的普通 @ 文本仅在二期 creation.enabled 时进入草稿；当 `attachments.enabled=true` 时，私聊和未绑定入口群的普通图文/文件说明也沿现有创建入口建草稿。已绑定任务群或话题中的普通输入继续当前会话，只有 /new 创建新草稿。未启用二期时回一条明确的使用说明，不创建会话。
+普通消息按精确话题、群级绑定的顺序查找会话。普通引用回复可以有 `root_id`，来源话题由平台 `thread_id` 区分。已有群会话可处理未单独绑定的话题输入，进度和结果按入站话题身份回复。普通群引用消息也可成为话题根；投递前读回匹配的根消息、群及平台话题 ID，并核验其引用父消息位于该话题之外。配置快速启动目录后，部署所有者在新群主聊天首次明确 @ 可启动群级会话。其他操作者在授权入口群或工作群使用该入口。群也没有会话时，话题内首次普通 @ 创建话题会话。`/thread-session` 可在复用群会话的话题内快速创建独立会话，`/new` 继续使用创建卡确认目录。详见[创建入口](09-feishu-task-creation.md#入口路由表)和[飞书消息概述](https://open.feishu.cn/document/server-docs/im-v1/message/intro)。
 
 ## 图片、文件与权限入口
 

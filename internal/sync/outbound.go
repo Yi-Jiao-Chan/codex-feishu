@@ -53,6 +53,8 @@ type Outbound struct {
 	Now                   func() time.Time // Clock at response receipt, not request start.
 }
 
+var errSharedTopicUnavailable = errors.New("source topic is unavailable for this group reply")
+
 type DeliveryResult struct {
 	AttemptID, Key, Kind, TurnID, State, MessageID string
 }
@@ -105,6 +107,12 @@ func (o Outbound) DispatchOne(ctx context.Context, host, thread string, nowMS in
 			}
 		}
 		result, claimed, err := o.claimAndDispatch(ctx, host, thread, m, claimAt, options)
+		if errors.Is(err, errSharedTopicUnavailable) {
+			if readbackErr == nil {
+				readbackErr = err
+			}
+			continue
+		}
 		if err != nil {
 			return result, err
 		}
@@ -142,7 +150,17 @@ func (o Outbound) claimAndDispatch(ctx context.Context, host, thread string, m s
 	if binding.RepairRequired {
 		return DeliveryResult{}, false, store.ErrTargetRepair
 	}
-	if binding.FollowMode == "topic" {
+	target := binding
+	if binding.FollowMode != "topic" && m.ParentMessageID != "" {
+		root, platformThread, err := o.Store.InputSourceTopic(ctx, host, thread, m.ParentMessageID)
+		if err != nil {
+			return DeliveryResult{}, false, err
+		}
+		if root != "" {
+			target.FollowMode, target.RootMessageID, target.PlatformThreadID = "topic", root, platformThread
+		}
+	}
+	if target.FollowMode == "topic" {
 		if _, ok := o.Gateway.(TopicMessageGateway); !ok {
 			return DeliveryResult{}, false, errors.New("topic reply gateway unavailable")
 		}
@@ -182,12 +200,15 @@ func (o Outbound) claimAndDispatch(ctx context.Context, host, thread string, m s
 	if err := leaseCtx.Err(); err != nil {
 		return DeliveryResult{}, false, err
 	}
-	if binding.FollowMode == "topic" {
+	if target.FollowMode == "topic" {
 		reader, _ := o.Gateway.(TopicRootReader)
 		if reader == nil {
 			reader = o.Readback
 		}
-		if err := VerifyTopicRoot(leaseCtx, reader, binding); err != nil {
+		if err := VerifyTopicRoot(leaseCtx, reader, target); err != nil {
+			if binding.FollowMode != "topic" {
+				return DeliveryResult{}, false, errors.Join(errSharedTopicUnavailable, err)
+			}
 			if errors.Is(err, ErrTopicRootGone) {
 				if persistErr := o.Store.MarkBindingRepair(leaseCtx, host, thread, "topic_root_unavailable"); persistErr != nil {
 					return DeliveryResult{}, false, persistErr
@@ -278,7 +299,10 @@ func (o Outbound) claimAndDispatch(ctx context.Context, host, thread string, m s
 		}
 	}
 	o.Latency.Record(stage+".rpc", host, thread, m.TurnID, m.Key, time.Since(rpcStarted), latency.Result(sendErr))
-	if topicThreadID != "" {
+	if binding.FollowMode != "topic" && topicThreadID != "" && topicThreadID != a.PlatformThreadID {
+		sendErr = &feishu.Unknown{Operation: "topic reply returned a different thread"}
+	}
+	if binding.FollowMode == "topic" && topicThreadID != "" {
 		if persistErr := o.Store.RecordBindingPlatformThread(leaseCtx, host, thread, topicThreadID); persistErr != nil {
 			if errors.Is(persistErr, store.ErrConflict) {
 				if markErr := o.Store.MarkBindingRepair(leaseCtx, host, thread, "topic_identity_conflict"); markErr != nil {
@@ -318,7 +342,7 @@ func (o Outbound) claimAndDispatch(ctx context.Context, host, thread string, m s
 			result.State = "rejected"
 		}
 	}
-	if a.FollowMode == "topic" && feishu.TopicTargetRejected(sendErr) {
+	if binding.FollowMode == "topic" && feishu.TopicTargetRejected(sendErr) {
 		if err := o.Store.MarkBindingRepair(leaseCtx, host, thread, "topic_target_rejected"); err != nil {
 			return result, true, err
 		}

@@ -83,7 +83,7 @@ type CreationDraft struct {
 	ID, HostID, AppID, CreatorID, SourceMessageID, SourceChatID, SourceChatType        string
 	SourceRootID, SourceThreadID, Body, Directory, ProjectID, FollowMode, TargetChatID string
 	Token, State, View, BrowsePath, BrowseCursor, CardID, ErrorCode                    string
-	WorkspaceMode, BaseBranch                                                          string
+	WorkspaceMode, BaseBranch, ExistingTarget                                          string
 	Attachments                                                                        []CreationAttachment
 	Revision, ExpiresAtMS, CreatedAtMS, CardRevision                                   int64
 }
@@ -135,13 +135,13 @@ type CreationAction struct {
 	Revision, CreatedAtMS             int64
 }
 
-const creationDraftColumns = `draft_id,host_id,app_id,creator_id,source_message_id,source_chat_id,source_chat_type,source_root_id,source_thread_id,body,directory,project_id,follow_mode,target_chat_id,revision,token,expires_at_ms,created_at_ms,state,view,browse_path,browse_cursor,card_id,card_revision,error_code,workspace_mode,base_branch,attachments_json`
+const creationDraftColumns = `draft_id,host_id,app_id,creator_id,source_message_id,source_chat_id,source_chat_type,source_root_id,source_thread_id,body,directory,project_id,follow_mode,target_chat_id,revision,token,expires_at_ms,created_at_ms,state,view,browse_path,browse_cursor,card_id,card_revision,error_code,workspace_mode,base_branch,attachments_json,existing_target`
 const creationIntentColumns = `intent_id,draft_id,host_id,app_id,creator_id,body,directory,project_id,follow_mode,target_chat_id,owner_id,members_json,name,state,chat_id,root_message_id,platform_thread_id,native_thread_id,receipt_id,created_at_ms,error_code,workspace_mode,base_branch,base_commit,git_root,git_common_dir,worktree_path`
 const creationAttemptColumns = `attempt_id,draft_id,step,params_json,state,remote_id,result_json,created_at_ms`
 
 func scanCreationDraft(row rowScanner) (d CreationDraft, err error) {
 	var attachments string
-	err = row.Scan(&d.ID, &d.HostID, &d.AppID, &d.CreatorID, &d.SourceMessageID, &d.SourceChatID, &d.SourceChatType, &d.SourceRootID, &d.SourceThreadID, &d.Body, &d.Directory, &d.ProjectID, &d.FollowMode, &d.TargetChatID, &d.Revision, &d.Token, &d.ExpiresAtMS, &d.CreatedAtMS, &d.State, &d.View, &d.BrowsePath, &d.BrowseCursor, &d.CardID, &d.CardRevision, &d.ErrorCode, &d.WorkspaceMode, &d.BaseBranch, &attachments)
+	err = row.Scan(&d.ID, &d.HostID, &d.AppID, &d.CreatorID, &d.SourceMessageID, &d.SourceChatID, &d.SourceChatType, &d.SourceRootID, &d.SourceThreadID, &d.Body, &d.Directory, &d.ProjectID, &d.FollowMode, &d.TargetChatID, &d.Revision, &d.Token, &d.ExpiresAtMS, &d.CreatedAtMS, &d.State, &d.View, &d.BrowsePath, &d.BrowseCursor, &d.CardID, &d.CardRevision, &d.ErrorCode, &d.WorkspaceMode, &d.BaseBranch, &attachments, &d.ExistingTarget)
 	if err == nil {
 		err = json.Unmarshal([]byte(attachments), &d.Attachments)
 		if len(d.Attachments) == 0 {
@@ -176,6 +176,15 @@ func (s *Store) CreationDraftByToken(ctx context.Context, host, app, token strin
 // ReceiveCreationDraft deduplicates the source event even after cancellation,
 // expiry, submission, or a response lost between commit and receiver return.
 func (s *Store) ReceiveCreationDraft(ctx context.Context, d CreationDraft) (CreationDraft, bool, error) {
+	return receiveCreationDraft(ctx, s.DB, d)
+}
+
+type creationWriter interface {
+	submissionQuerier
+	ExecContext(context.Context, string, ...any) (sql.Result, error)
+}
+
+func receiveCreationDraft(ctx context.Context, q creationWriter, d CreationDraft) (CreationDraft, bool, error) {
 	if d.HostID == "" || d.AppID == "" || d.CreatorID == "" || d.SourceMessageID == "" || d.SourceChatID == "" || d.ExpiresAtMS <= d.CreatedAtMS || d.CreatedAtMS <= 0 || d.SourceChatType != "p2p" && d.SourceChatType != "group" {
 		return d, false, ErrConflict
 	}
@@ -190,7 +199,7 @@ func (s *Store) ReceiveCreationDraft(ctx context.Context, d CreationDraft) (Crea
 		return d, false, err
 	}
 	d.ID, d.Token = ID(), ID()
-	r, err := s.DB.ExecContext(ctx, `INSERT OR IGNORE INTO creation_drafts(draft_id,host_id,app_id,creator_id,source_message_id,source_chat_id,source_chat_type,source_root_id,source_thread_id,body,directory,project_id,follow_mode,target_chat_id,token,expires_at_ms,created_at_ms,workspace_mode,base_branch,attachments_json) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`, d.ID, d.HostID, d.AppID, d.CreatorID, d.SourceMessageID, d.SourceChatID, d.SourceChatType, d.SourceRootID, d.SourceThreadID, d.Body, d.Directory, d.ProjectID, d.FollowMode, d.TargetChatID, d.Token, d.ExpiresAtMS, d.CreatedAtMS, d.WorkspaceMode, d.BaseBranch, attachments)
+	r, err := q.ExecContext(ctx, `INSERT OR IGNORE INTO creation_drafts(draft_id,host_id,app_id,creator_id,source_message_id,source_chat_id,source_chat_type,source_root_id,source_thread_id,body,directory,project_id,follow_mode,target_chat_id,token,expires_at_ms,created_at_ms,workspace_mode,base_branch,attachments_json,existing_target) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`, d.ID, d.HostID, d.AppID, d.CreatorID, d.SourceMessageID, d.SourceChatID, d.SourceChatType, d.SourceRootID, d.SourceThreadID, d.Body, d.Directory, d.ProjectID, d.FollowMode, d.TargetChatID, d.Token, d.ExpiresAtMS, d.CreatedAtMS, d.WorkspaceMode, d.BaseBranch, attachments, d.ExistingTarget)
 	if err != nil {
 		return d, false, err
 	}
@@ -198,7 +207,7 @@ func (s *Store) ReceiveCreationDraft(ctx context.Context, d CreationDraft) (Crea
 	if err != nil {
 		return d, false, err
 	}
-	saved, err := scanCreationDraft(s.DB.QueryRowContext(ctx, `SELECT `+creationDraftColumns+` FROM creation_drafts WHERE host_id=? AND app_id=? AND source_message_id=?`, d.HostID, d.AppID, d.SourceMessageID))
+	saved, err := scanCreationDraft(q.QueryRowContext(ctx, `SELECT `+creationDraftColumns+` FROM creation_drafts WHERE host_id=? AND app_id=? AND source_message_id=?`, d.HostID, d.AppID, d.SourceMessageID))
 	if err == nil && (saved.CreatorID != d.CreatorID || saved.SourceChatID != d.SourceChatID || saved.SourceChatType != d.SourceChatType) {
 		return saved, false, ErrConflict
 	}
@@ -268,9 +277,17 @@ func (s *Store) ClaimCreationIntent(ctx context.Context, d CreationDraft, i Crea
 		return i, false, err
 	}
 	defer tx.Rollback()
+	result, fresh, err := claimCreationIntentTx(ctx, tx, d, i, nowMS)
+	if err != nil {
+		return result, fresh, err
+	}
+	return result, fresh, tx.Commit()
+}
+
+func claimCreationIntentTx(ctx context.Context, tx *sql.Tx, d CreationDraft, i CreationIntent, nowMS int64) (CreationIntent, bool, error) {
 	old, err := scanCreationIntent(tx.QueryRowContext(ctx, `SELECT `+creationIntentColumns+` FROM creation_workflows WHERE draft_id=?`, d.ID))
 	if err == nil {
-		return old, false, tx.Commit()
+		return old, false, nil
 	}
 	if !errors.Is(err, sql.ErrNoRows) {
 		return i, false, err
@@ -284,6 +301,11 @@ func (s *Store) ClaimCreationIntent(ctx context.Context, d CreationDraft, i Crea
 	i.Directory, i.WorkspaceMode, i.BaseBranch = d.Directory, d.WorkspaceMode, d.BaseBranch
 	if !validCreationWorkspace(i) {
 		return i, false, ErrConflict
+	}
+	if d.ExistingTarget != "" {
+		if err := claimExistingCreationTarget(ctx, tx, d, &i); err != nil {
+			return i, false, err
+		}
 	}
 	r, err := tx.ExecContext(ctx, `UPDATE creation_drafts SET body=?,directory=?,project_id=?,follow_mode=?,target_chat_id=?,workspace_mode=?,base_branch=?,state='creating',revision=revision+1,error_code='' WHERE draft_id=? AND host_id=? AND app_id=? AND creator_id=? AND token=? AND card_id=? AND revision=? AND state='draft' AND expires_at_ms>?`, d.Body, d.Directory, d.ProjectID, d.FollowMode, d.TargetChatID, d.WorkspaceMode, d.BaseBranch, d.ID, d.HostID, d.AppID, d.CreatorID, d.Token, d.CardID, d.Revision, nowMS)
 	if err != nil {
@@ -300,11 +322,11 @@ func (s *Store) ClaimCreationIntent(ctx context.Context, d CreationDraft, i Crea
 	if err != nil {
 		return i, false, err
 	}
-	_, err = tx.ExecContext(ctx, `INSERT INTO creation_workflows(intent_id,draft_id,host_id,app_id,creator_id,body,directory,project_id,follow_mode,target_chat_id,owner_id,members_json,name,state,created_at_ms,workspace_mode,base_branch,base_commit,git_root,git_common_dir,worktree_path) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,'ready',?,?,?,?,?,?,?)`, i.ID, i.DraftID, i.HostID, i.AppID, i.CreatorID, i.Body, i.Directory, i.ProjectID, i.FollowMode, i.TargetChatID, i.OwnerID, string(members), i.Name, nowMS, i.WorkspaceMode, i.BaseBranch, i.BaseCommit, i.GitRoot, i.GitCommonDir, i.WorktreePath)
+	_, err = tx.ExecContext(ctx, `INSERT INTO creation_workflows(intent_id,draft_id,host_id,app_id,creator_id,body,directory,project_id,follow_mode,target_chat_id,owner_id,members_json,name,state,created_at_ms,workspace_mode,base_branch,base_commit,git_root,git_common_dir,worktree_path,chat_id,root_message_id,platform_thread_id) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,'ready',?,?,?,?,?,?,?,?,?,?)`, i.ID, i.DraftID, i.HostID, i.AppID, i.CreatorID, i.Body, i.Directory, i.ProjectID, i.FollowMode, i.TargetChatID, i.OwnerID, string(members), i.Name, nowMS, i.WorkspaceMode, i.BaseBranch, i.BaseCommit, i.GitRoot, i.GitCommonDir, i.WorktreePath, i.ChatID, i.RootMessageID, i.PlatformThreadID)
 	if err != nil {
 		return i, false, err
 	}
-	return i, true, tx.Commit()
+	return i, true, nil
 }
 
 func (s *Store) CreationIntent(ctx context.Context, draft string) (CreationIntent, error) {
@@ -315,7 +337,12 @@ func (s *Store) CreationDrafts(ctx context.Context, host, app string, nowMS int6
 	if _, err := s.DB.ExecContext(ctx, `UPDATE creation_drafts SET state='expired',revision=revision+1 WHERE host_id=? AND app_id=? AND state='draft' AND expires_at_ms<=?`, host, app, nowMS); err != nil {
 		return nil, err
 	}
-	rows, err := s.DB.QueryContext(ctx, `SELECT `+creationDraftColumns+` FROM creation_drafts WHERE host_id=? AND app_id=? AND (state='creating' OR card_revision<revision) ORDER BY last_polled_at_ms,created_at_ms,draft_id LIMIT 64`, host, app)
+	rows, err := s.DB.QueryContext(ctx, `SELECT `+creationDraftColumns+` FROM creation_drafts d
+ WHERE host_id=? AND app_id=? AND view<>'quick-wait' AND (state='creating' OR card_revision<revision)
+ AND (view<>'quick-start' OR card_id<>'' OR error_code NOT IN ('','input-collecting')
+   OR EXISTS(SELECT 1 FROM creation_attempts a WHERE a.draft_id=d.draft_id
+     AND a.step LIKE 'entry:%' AND a.state IN ('dispatching','unknown')))
+ ORDER BY last_polled_at_ms,created_at_ms,draft_id LIMIT 64`, host, app)
 	if err != nil {
 		return nil, err
 	}
@@ -334,7 +361,7 @@ func (s *Store) CreationDrafts(ctx context.Context, host, app string, nowMS int6
 // CreatingDrafts is owned by the single remote-creation worker. UI polling
 // uses CreationDrafts independently, so a slow native RPC cannot hold its lane.
 func (s *Store) CreatingDrafts(ctx context.Context, host, app string) ([]CreationDraft, error) {
-	rows, err := s.DB.QueryContext(ctx, `SELECT `+creationDraftColumns+` FROM creation_drafts WHERE host_id=? AND app_id=? AND state='creating' ORDER BY last_polled_at_ms,created_at_ms,draft_id LIMIT 64`, host, app)
+	rows, err := s.DB.QueryContext(ctx, `SELECT `+creationDraftColumns+` FROM creation_drafts WHERE host_id=? AND app_id=? AND state='creating' AND view<>'quick-wait' ORDER BY last_polled_at_ms,created_at_ms,draft_id LIMIT 64`, host, app)
 	if err != nil {
 		return nil, err
 	}
@@ -707,7 +734,11 @@ func (s *Store) MaterializeCreation(ctx context.Context, draft string) (Binding,
 	if b.IntentID != i.ID || b.ChatID != chat || b.RootMessageID != i.RootMessageID || (b.FollowMode == "topic") != (i.FollowMode == "topic") {
 		return b, Receipt{}, ErrConflict
 	}
-	r := Receipt{ID: ID(), AppID: i.AppID, MessageID: d.SourceMessageID, ReplyMessageID: i.RootMessageID, ThreadID: i.NativeThreadID, ChatID: chat, Body: i.Body, ActionToken: ID(), State: "received"}
+	reply := i.RootMessageID
+	if d.ExistingTarget != "" {
+		reply = d.SourceMessageID
+	}
+	r := Receipt{ID: ID(), AppID: i.AppID, MessageID: d.SourceMessageID, ReplyMessageID: reply, ThreadID: i.NativeThreadID, ChatID: chat, Body: i.Body, ActionToken: ID(), State: "received"}
 	if len(d.Attachments) > 0 {
 		r.State = "collecting"
 	}
@@ -723,11 +754,16 @@ func (s *Store) MaterializeCreation(ctx context.Context, draft string) (Binding,
 	if err = tx.QueryRowContext(ctx, `SELECT id,client_id,action_token,state,thread_id,chat_id,reply_message_id FROM m0_receipts WHERE app_id=? AND message_id=?`, i.AppID, d.SourceMessageID).Scan(&r.ID, &r.ClientID, &r.ActionToken, &r.State, &r.ThreadID, &r.ChatID, &r.ReplyMessageID); err != nil {
 		return b, r, err
 	}
-	if r.ThreadID != i.NativeThreadID || r.ChatID != chat || r.ReplyMessageID != i.RootMessageID {
+	if r.ThreadID != i.NativeThreadID || r.ChatID != chat || r.ReplyMessageID != reply {
 		return b, r, ErrConflict
 	}
 	if _, err = tx.ExecContext(ctx, `UPDATE creation_workflows SET receipt_id=? WHERE intent_id=? AND (receipt_id='' OR receipt_id=?)`, r.ID, i.ID, r.ID); err != nil {
 		return b, r, err
+	}
+	if fresh == 1 && d.ExistingTarget == "group" {
+		if err = recordInputSourceTopicTx(ctx, tx, r.ID, d.SourceRootID, d.SourceThreadID); err != nil {
+			return b, r, err
+		}
 	}
 	if fresh == 1 && len(d.Attachments) > 0 {
 		if err = materializeCreationAttachmentsTx(ctx, tx, d, i, r); err != nil {

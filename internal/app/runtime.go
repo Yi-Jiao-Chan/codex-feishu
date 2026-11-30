@@ -902,6 +902,15 @@ func (r *Runtime) runActor(ctx context.Context, a *threadActor) actorExit {
 		if !nameStateKnown || b.FollowMode == "topic" || r.groupNames == nil || queuedTitle == title {
 			return true
 		}
+		shared, err := r.Store.IsSharedGroupCreation(ctx, b)
+		if err != nil {
+			r.notice("group.name_sync_pending")
+			return false
+		}
+		if shared {
+			queuedTitle = title
+			return true
+		}
 		request, err := r.Store.StageGroupNameRequest(ctx, store.GroupNameScope{AppID: r.AppID, OwnerID: r.OwnerID, Binding: b}, title, r.now().UnixMilli())
 		if err != nil {
 			r.notice("group.name_sync_pending")

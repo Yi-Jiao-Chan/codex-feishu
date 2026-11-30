@@ -197,3 +197,23 @@ func TestValidateCreationEnforcesModesTopicsIDsAndTTL(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestValidateCreationQuickStartDirectory(t *testing.T) {
+	c, _, _, _ := enabledCreationConfig(t)
+	root := c.Creation.AllowedRoots[0]
+	for _, tc := range []struct {
+		path string
+		ok   bool
+	}{
+		{"", true},
+		{root, true},
+		{"relative", false},
+		{t.TempDir(), false},
+		{filepath.Join(root, "missing"), false},
+	} {
+		c.Creation.QuickStartDirectory = tc.path
+		if err := c.ValidateCreation(); (err == nil) != tc.ok {
+			t.Errorf("unexpected validation for %q: %v", tc.path, err)
+		}
+	}
+}

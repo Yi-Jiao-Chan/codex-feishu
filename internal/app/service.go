@@ -352,7 +352,7 @@ func (s *Service) Run(parent context.Context) error {
 		if !ok {
 			return errors.New("creation gateway capabilities unavailable")
 		}
-		m := &creation.Manager{Store: s.Store, Config: s.Config, Gateway: gateway, Now: s.Now, Notice: s.Notice}
+		m := &creation.Manager{Store: s.Store, Config: s.Config, Gateway: gateway, Now: s.Now, Notice: s.Notice, Wake: s.Wake}
 		m.Native = func() creation.Native {
 			s.mu.RLock()
 			defer s.mu.RUnlock()
@@ -911,9 +911,9 @@ func (s *Service) receivedLoop(ctx context.Context) {
 func (s *Service) claimTask(ctx context.Context, chat, message, kind, token string, revision int64) (string, error) {
 	// Claim is local DB work. It must not wait for a thread actor holding an
 	// RPC or reuse that actor's render cache. A fresh object reads durable state.
-	b, err := s.Store.BindingByChat(ctx, s.Config.Host.ID, chat)
+	b, err := s.Store.BindingByMessage(ctx, s.Config.Host.ID, chat, message)
 	if errors.Is(err, sql.ErrNoRows) {
-		b, err = s.Store.BindingByMessage(ctx, s.Config.Host.ID, chat, message)
+		b, err = s.Store.BindingByChat(ctx, s.Config.Host.ID, chat)
 	}
 	if err != nil || !s.actionAvailable(b.ThreadID) {
 		return "", store.ErrSubmissionStale

@@ -66,17 +66,27 @@ func freezeFollowAttemptTx(ctx context.Context, tx *sql.Tx, id, host, thread, ch
 			}
 		}
 
-	} else if thread == "" {
-		// Source targets are trusted platform event fields saved atomically with
-		// this command. A topic outside any native binding still stays in topic.
-		err = tx.QueryRowContext(ctx, `SELECT source.root_message_id,source.platform_thread_id FROM command_source_targets source JOIN command_replies c USING(app_id,message_id) WHERE c.attempt_id=? AND c.host_id=? AND c.chat_id=? AND c.message_id=? AND c.thread_id='' AND source.host_id=c.host_id AND source.chat_id=c.chat_id`, id, host, chat, parent).Scan(&t.RootMessageID, &t.PlatformThreadID)
-		if err == nil {
+	} else if thread != "" {
+		return ErrConflict
+	}
+	if t.FollowMode != "topic" {
+		// Command events and input receipts record their source separately from
+		// the session, so a group session can reply inside the initiating topic.
+		err = tx.QueryRowContext(ctx, `SELECT source.root_message_id,source.platform_thread_id FROM command_source_targets source JOIN command_replies c USING(app_id,message_id) WHERE c.attempt_id=? AND c.host_id=? AND c.chat_id=? AND c.message_id=? AND c.thread_id=? AND source.host_id=c.host_id AND source.chat_id=c.chat_id`, id, host, chat, parent, thread).Scan(&t.RootMessageID, &t.PlatformThreadID)
+		if errors.Is(err, sql.ErrNoRows) {
+			root, platformThread, err := inputSourceTopic(ctx, tx, host, thread, parent)
+			if err != nil {
+				return err
+			}
+			if root != "" {
+				t.RootMessageID, t.PlatformThreadID = root, platformThread
+				t.FollowMode = "topic"
+			}
+		} else if err == nil {
 			t.FollowMode = "topic"
-		} else if !errors.Is(err, sql.ErrNoRows) {
+		} else {
 			return err
 		}
-	} else {
-		return ErrConflict
 	}
 
 	return commandWriteOne(ctx, tx, `INSERT INTO frozen_follow_attempts(`+followAttemptColumns+`) VALUES(?,?,?,?,?,?,?,?)`, t.AttemptID, t.HostID, t.ThreadID, t.ChatID, t.FollowMode, t.RootMessageID, t.PlatformThreadID, t.ParentMessageID)

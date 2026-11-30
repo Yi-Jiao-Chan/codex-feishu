@@ -7,7 +7,7 @@ import (
 )
 
 // CreationAttachment is an immutable reference to the creating message's
-// resources. Downloads begin only after the user confirms the creation draft.
+// resources. Downloads begin once creation has claimed its target.
 type CreationAttachment struct {
 	Kind        string `json:"kind"`
 	ResourceKey string `json:"resource_key"`
@@ -35,16 +35,20 @@ func materializeCreationAttachmentsTx(ctx context.Context, tx *sql.Tx, d Creatio
 	if err := mirrorWriteOne(ctx, tx, `INSERT INTO submission_order(receipt_id) VALUES(?)`, r.ID); err != nil {
 		return err
 	}
+	return sealCreationAttachmentsTx(ctx, tx, d, r, r.ReplyMessageID, i.CreatedAtMS, scope)
+}
+
+func sealCreationAttachmentsTx(ctx context.Context, tx *sql.Tx, d CreationDraft, r Receipt, anchor string, createdAtMS int64, scope SubmissionScope) error {
 	batch := ID()
 	// Replies belong to the newly created target. Individual resource GETs
 	// retain the original source message, even when it came from another chat.
-	if err := mirrorWriteOne(ctx, tx, `INSERT INTO attachment_batches(batch_id,host_id,app_id,thread_id,chat_id,sender_id,token,state,first_message_id,receipt_id,created_at_ms) VALUES(?,?,?,?,?,?,?,'sealed',?,?,?)`, batch, scope.HostID, scope.AppID, scope.ThreadID, r.ChatID, d.CreatorID, ID(), i.RootMessageID, r.ID, i.CreatedAtMS); err != nil {
+	if err := mirrorWriteOne(ctx, tx, `INSERT INTO attachment_batches(batch_id,host_id,app_id,thread_id,chat_id,sender_id,token,state,first_message_id,receipt_id,created_at_ms) VALUES(?,?,?,?,?,?,?,'sealed',?,?,?)`, batch, scope.HostID, scope.AppID, scope.ThreadID, r.ChatID, d.CreatorID, ID(), anchor, r.ID, createdAtMS); err != nil {
 		return err
 	}
 	if err := mirrorWriteOne(ctx, tx, `INSERT INTO attachment_events(app_id,message_id,batch_id,receipt_id) VALUES(?,?,?,?)`, scope.AppID, d.SourceMessageID, batch, r.ID); err != nil {
 		return err
 	}
-	if err := mirrorWriteOne(ctx, tx, `INSERT INTO attachment_parts(part_id,batch_id,ordinal,kind,text,message_id,state) VALUES(?,?,0,'text',?,?,'ready')`, ID(), batch, i.Body, d.SourceMessageID); err != nil {
+	if err := mirrorWriteOne(ctx, tx, `INSERT INTO attachment_parts(part_id,batch_id,ordinal,kind,text,message_id,state) VALUES(?,?,0,'text',?,?,'ready')`, ID(), batch, d.Body, d.SourceMessageID); err != nil {
 		return err
 	}
 	for ordinal, part := range d.Attachments {

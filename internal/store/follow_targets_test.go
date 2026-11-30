@@ -27,7 +27,7 @@ func topicBinding(t *testing.T, s *Store, thread, root string) Binding {
 	}
 	return b
 }
-func TestFollowTargetsIsolateTopicsAndRejectMixedTargets(t *testing.T) {
+func TestFollowTargetsPreferExactTopicsAndFallBackToGroup(t *testing.T) {
 	s, _ := discoveryStore(t)
 	ctx := context.Background()
 	a := topicBinding(t, s, "one", "root-one")
@@ -38,7 +38,7 @@ func TestFollowTargetsIsolateTopicsAndRejectMixedTargets(t *testing.T) {
 			t.Fatalf("wrong topic: %+v %v", got, err)
 		}
 	}
-	for _, v := range [][3]string{{"", "", ""}, {"root-one", "platform-root-two", ""}, {"root-one", "", "foreign"}, {"", "platform-missing", ""}} {
+	for _, v := range [][3]string{{"", "", ""}, {"root-one", "", "foreign"}, {"", "platform-missing", ""}} {
 		host := "host"
 		if v[2] != "" {
 			host = v[2]
@@ -63,8 +63,22 @@ func TestFollowTargetsIsolateTopicsAndRejectMixedTargets(t *testing.T) {
 	}
 	s.ClaimGroupDispatch(ctx, i.ID)
 	s.ConfirmGroup(ctx, i.ID, "workgroup")
-	if err = s.BindConfirmedGroup(ctx, i.ID); err == nil {
-		t.Fatal("group mixed into shared topic chat")
+	if err = s.BindConfirmedGroup(ctx, i.ID); err != nil {
+		t.Fatal("group and topics must coexist", err)
+	}
+	for _, v := range []struct{ root, platform, thread string }{
+		{"", "", "mixed"},
+		{"new-root", "new-platform", "mixed"},
+		{a.RootMessageID, a.PlatformThreadID, a.ThreadID},
+		{b.RootMessageID, b.PlatformThreadID, b.ThreadID},
+	} {
+		got, err := s.BindingByTarget(ctx, "host", "workgroup", v.root, v.platform)
+		if err != nil || got.ThreadID != v.thread {
+			t.Fatalf("wrong group/topic binding for %v: %+v %v", v, got, err)
+		}
+	}
+	if _, err := s.BindingByTarget(ctx, "host", "workgroup", a.RootMessageID, b.PlatformThreadID); !errors.Is(err, ErrConflict) {
+		t.Fatal("conflicting topic identities fell through to the group", err)
 	}
 	if err = s.RecordBindingPlatformThread(ctx, "host", "one", "platform-root-two"); err == nil {
 		t.Fatal("retargeted platform topic")
@@ -183,5 +197,44 @@ func TestTopicRootRoutesBeforePlatformThreadKnown(t *testing.T) {
 	}
 	if _, err = s.BindingByTarget(ctx, "host", "workgroup", "", "new-platform"); !errors.Is(err, sql.ErrNoRows) {
 		t.Fatal("unrecorded platform guessed a topic", err)
+	}
+}
+
+func TestSchema38KeepsExistingTopicsAndLetsTheirGroupBind(t *testing.T) {
+	s, path := discoveryStore(t)
+	ctx := context.Background()
+	old := topicBinding(t, s, "existing-topic", "existing-root")
+	if _, err := s.DB.Exec(`
+	 DROP TABLE input_source_topics;
+	 DROP TABLE creation_target_claims;
+	 ALTER TABLE creation_drafts DROP COLUMN existing_target;
+	 CREATE TRIGGER bindings_no_mixed_insert BEFORE INSERT ON bindings
+	  WHEN EXISTS(SELECT 1 FROM bindings b WHERE b.host_id=NEW.host_id AND b.chat_id=NEW.chat_id AND b.follow_mode!=NEW.follow_mode)
+	  BEGIN SELECT RAISE(ABORT,'mixed group/topic target'); END;
+	 PRAGMA user_version=37;`); err != nil {
+		t.Fatal(err)
+	}
+	s.Close()
+	upgraded, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer upgraded.Close()
+	if got, err := upgraded.BindingByTarget(ctx, old.HostID, old.ChatID, old.RootMessageID, old.PlatformThreadID); err != nil || got != old {
+		t.Fatal("migration changed an existing topic binding", got, err)
+	}
+	eligible(t, upgraded, "new-group-session")
+	i, err := upgraded.PrepareGroup(ctx, old.HostID, "new-group-session", "owner", "group", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := upgraded.ClaimGroupDispatch(ctx, i.ID); err != nil {
+		t.Fatal(err)
+	}
+	if err := upgraded.ConfirmGroup(ctx, i.ID, old.ChatID); err != nil {
+		t.Fatal(err)
+	}
+	if err := upgraded.BindConfirmedGroup(ctx, i.ID); err != nil {
+		t.Fatal("schema 38 could not coexist with the existing topic", err)
 	}
 }

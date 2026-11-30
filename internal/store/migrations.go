@@ -5,7 +5,7 @@ import (
 	"errors"
 )
 
-const SchemaVersion = 37
+const SchemaVersion = 38
 
 const LegacyAdoptionSchema = `
 CREATE TABLE legacy_adoptions (
@@ -552,6 +552,23 @@ ALTER TABLE outbound_attempts ADD COLUMN platform_thread_id TEXT NOT NULL DEFAUL
 			return err
 		}
 		if _, err = tx.Exec("PRAGMA user_version=37"); err != nil {
+			return err
+		}
+	}
+	if version < 38 {
+		var present int
+		if err = tx.QueryRow(`SELECT COUNT(*) FROM pragma_table_info('creation_drafts') WHERE name='existing_target'`).Scan(&present); err != nil {
+			return err
+		}
+		if present == 0 {
+			if _, err = tx.Exec(`ALTER TABLE creation_drafts ADD COLUMN existing_target TEXT NOT NULL DEFAULT '' CHECK(existing_target IN ('','group','topic'))`); err != nil {
+				return err
+			}
+		}
+		if _, err = tx.Exec(SharedChatCreationSchema); err != nil {
+			return err
+		}
+		if _, err = tx.Exec("PRAGMA user_version=38"); err != nil {
 			return err
 		}
 	}

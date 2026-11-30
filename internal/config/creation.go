@@ -20,6 +20,7 @@ type CreationConfig struct {
 	WorkgroupChatIDs     []string `toml:"workgroup_chat_ids" json:"workgroup_chat_ids"`
 	AllowedRoots         []string `toml:"allowed_roots" json:"allowed_roots"`
 	CommonDirectories    []string `toml:"common_directories" json:"common_directories"`
+	QuickStartDirectory  string   `toml:"quick_start_directory" json:"quick_start_directory,omitempty"`
 	TopicsEnabled        bool     `toml:"topics_enabled" json:"topics_enabled"`
 	DraftTTLSeconds      int      `toml:"draft_ttl_seconds" json:"draft_ttl_seconds"`
 	DirectorySearchDepth int      `toml:"directory_search_depth" json:"directory_search_depth"`
@@ -66,6 +67,20 @@ func (c Config) ValidateCreation() error {
 	roots, err := canonicalCreationDirectories(creation.AllowedRoots, creation.Enabled)
 	if err != nil {
 		return err
+	}
+	if creation.QuickStartDirectory != "" {
+		dir := creation.QuickStartDirectory
+		canonical, err := rules.CanonicalDirectory(dir)
+		if !filepath.IsAbs(dir) || err != nil || unix.Access(canonical, unix.R_OK|unix.W_OK|unix.X_OK) != nil {
+			return errors.New("creation.quick_start_directory must be an accessible absolute directory")
+		}
+		inside := false
+		for _, root := range roots {
+			inside = inside || rules.Inside(root, canonical)
+		}
+		if !inside {
+			return errors.New("creation.quick_start_directory is outside allowed_roots")
+		}
 	}
 	for _, directory := range creation.CommonDirectories {
 		if !filepath.IsAbs(directory) {
