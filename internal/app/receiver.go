@@ -30,6 +30,8 @@ type InboundCommand struct {
 	ThreadID                                  string // Empty for a private/unbound chat.
 	Unsupported                               bool
 	RouteFeedback                             string
+	BotMentioned                              bool
+	MentionedUsers                            []string
 }
 
 // Receiver authorizes bound routes before local durable work. Callbacks are
@@ -107,15 +109,15 @@ func (r *Receiver) Message(parent context.Context, e *im.P2MessageReceiveV1) err
 	}
 	standalone := r.Config.Attachments.Enabled && r.Config.Attachments.ReceiveStandalone && (ptr(msg.MessageType) == "image" || ptr(msg.MessageType) == "file")
 	unmentionedGroup := false
+	botMentioned := false
 	if chatType == "group" {
-		mentioned := false
 		for _, mention := range msg.Mentions {
 			if mention != nil && mention.Id != nil && ptr(mention.Id.OpenId) == r.BotID {
-				mentioned = true
+				botMentioned = true
 				break
 			}
 		}
-		unmentionedGroup = !mentioned && !standalone
+		unmentionedGroup = !botMentioned && !standalone
 		if unmentionedGroup && (!r.Config.Operator(user) || r.IsOneToOneGroup == nil) {
 			return nil
 		}
@@ -204,7 +206,14 @@ func (r *Receiver) Message(parent context.Context, e *im.P2MessageReceiveV1) err
 	if bindingErr != nil && !errors.Is(bindingErr, sql.ErrNoRows) {
 		return bindingErr
 	}
-	if standalone && (!bound || !r.Config.Operator(user)) {
+	operator := r.Config.Operator(user)
+	if !operator && bound && (botMentioned || standalone) && !unsupported && !strings.HasPrefix(text, "/") {
+		operator, err = r.Store.GroupOperator(ctx, r.Config.Host.ID, r.Config.Feishu.AppID, ptr(msg.ChatId), user)
+		if err != nil {
+			return err
+		}
+	}
+	if standalone && (!bound || !operator) {
 		return nil
 	}
 	if bound {
@@ -233,7 +242,7 @@ func (r *Receiver) Message(parent context.Context, e *im.P2MessageReceiveV1) err
 	fields := strings.Fields(text)
 	explicitCreation := len(fields) > 0 && (fields[0] == "/new" || fields[0] == creation.ThreadSessionCommand)
 	if !unsupported && (!hasResources || ptr(msg.MessageType) == "post") && r.Create != nil && (topics == 0 || explicitCreation || r.Config.Creation.QuickStartDirectory != "") {
-		handled, err := r.Create(ctx, creation.Inbound{MessageID: ptr(msg.MessageId), ChatID: ptr(msg.ChatId), ChatType: chatType, UserID: user, Text: text, Parts: content.Parts, RootID: sourceRoot, PlatformThreadID: sourceThread, Bound: bound, Topic: sourceRoot != "", Mentioned: chatType == "group" && !unmentionedGroup && !standalone})
+		handled, err := r.Create(ctx, creation.Inbound{MessageID: ptr(msg.MessageId), ChatID: ptr(msg.ChatId), ChatType: chatType, UserID: user, Text: text, Parts: content.Parts, RootID: sourceRoot, PlatformThreadID: sourceThread, Bound: bound, Topic: sourceRoot != "", Mentioned: botMentioned && !standalone})
 		if errors.Is(err, creation.ErrTaskTooLong) || errors.Is(err, store.ErrAttachmentLimit) || errors.Is(err, creation.ErrQuickStartDirectory) || errors.Is(err, creation.ErrTopicAlreadyBound) || errors.Is(err, creation.ErrTopicCreationDisabled) {
 			if r.Command == nil {
 				return nil
@@ -273,6 +282,17 @@ func (r *Receiver) Message(parent context.Context, e *im.P2MessageReceiveV1) err
 	if unsupported || strings.HasPrefix(strings.TrimSpace(text), "/") || !bound {
 		if r.Command != nil {
 			command := InboundCommand{MessageID: ptr(msg.MessageId), ChatID: ptr(msg.ChatId), ChatType: chatType, UserID: user, Text: text, Unsupported: unsupported, SourceRootID: sourceRoot, SourceThreadID: sourceThread}
+			if len(fields) > 0 && fields[0] == "/allow" {
+				command.BotMentioned = botMentioned
+				for _, mention := range msg.Mentions {
+					if mention != nil && mention.Id != nil {
+						id := ptr(mention.Id.OpenId)
+						if id != "" && id != r.BotID {
+							command.MentionedUsers = append(command.MentionedUsers, id)
+						}
+					}
+				}
+			}
 			if bound {
 				command.ThreadID = b.ThreadID
 			}
@@ -280,7 +300,7 @@ func (r *Receiver) Message(parent context.Context, e *im.P2MessageReceiveV1) err
 		}
 		return nil
 	}
-	if !r.Config.Operator(user) {
+	if !operator {
 		return nil
 	}
 	scope := store.SubmissionScope{HostID: r.Config.Host.ID, AppID: r.Config.Feishu.AppID, ThreadID: b.ThreadID}

@@ -74,6 +74,15 @@ func (c Commands) Handle(ctx context.Context, in InboundCommand) error {
 	}
 	feedback := func(text string) { req.Kind, req.Feedback = "feedback", text }
 	switch command {
+	case "/allow":
+		switch {
+		case !operator || in.UserID != c.Config.Access.OwnerOpenID:
+			feedback("只有部署所有者可以授权群成员。")
+		case in.ChatType != "group" || !in.BotMentioned || len(in.MentionedUsers) != 1 || !config.ValidOpenID(in.MentionedUsers[0]):
+			feedback("请在需要授权的群里发送 @机器人 /allow @某位成员，每次授权一人。")
+		default:
+			req.Kind, req.GroupOperatorOpenID = "allow_group_operator", in.MentionedUsers[0]
+		}
 	case "/model":
 		if !operator {
 			feedback("会话设置仅限操作者修改或查看。")
