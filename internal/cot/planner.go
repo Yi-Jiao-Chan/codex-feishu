@@ -3,12 +3,19 @@ package cot
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"math"
 	"sort"
 	"strings"
 	"unicode/utf8"
 
 	"codex-feishu/internal/feishu"
+)
+
+const (
+	SegmentSoftLimit = 900
+	SegmentHardLimit = 1000
+	segmentBoundary  = SegmentSoftLimit - feishu.MaxCOTEvents
 )
 
 // State describes only confirmed event effects. Callers freeze Batch.Events and
@@ -21,6 +28,12 @@ type State struct {
 	Finished        bool                 `json:"finished"`
 	LastTimestampMS int64                `json:"last_timestamp_ms,omitempty"`
 	Items           map[string]ItemState `json:"items,omitempty"`
+	Segment         int                  `json:"segment,omitempty"`
+	EventCount      int                  `json:"event_count,omitempty"`
+	ClosingSegment  bool                 `json:"closing_segment,omitempty"`
+	SegmentFinished bool                 `json:"segment_finished,omitempty"`
+	LegacyRecovery  bool                 `json:"legacy_recovery,omitempty"`
+	SegmentNotice   *MessageState        `json:"segment_notice,omitempty"`
 }
 
 type ItemState struct {
@@ -39,6 +52,7 @@ type MessageState struct {
 	Started          bool   `json:"started"`
 	Ended            bool   `json:"ended"`
 	Text             string `json:"text,omitempty"`
+	Segment          int    `json:"segment,omitempty"`
 }
 
 type ToolState struct {
@@ -47,17 +61,20 @@ type ToolState struct {
 	Ended   bool   `json:"ended"`
 	Title   string `json:"title,omitempty"`
 	Result  string `json:"result,omitempty"`
+	Segment int    `json:"segment,omitempty"`
 }
 
 type Batch struct {
 	Events   []feishu.COTEvent `json:"events"`
 	State    State             `json:"state"`
 	CaughtUp bool              `json:"caught_up"`
+	Rollover bool              `json:"-"`
 }
 
 type planner struct {
-	doc Document
-	now int64
+	doc        Document
+	now        int64
+	eventLimit int
 	Batch
 }
 
@@ -84,7 +101,10 @@ func Plan(doc Document, confirmed State, nowMS int64) (Batch, error) {
 			return Batch{}, errors.New("COT presentation version changed after confirmation")
 		}
 	}
-	p := planner{doc: doc, now: nowMS, Batch: Batch{State: confirmed}}
+	if confirmed.EventCount < 0 || confirmed.EventCount > SegmentHardLimit || confirmed.Segment < 0 || confirmed.ClosingSegment || confirmed.SegmentFinished {
+		return Batch{}, errors.New("invalid active COT segment")
+	}
+	p := planner{doc: doc, now: nowMS, eventLimit: SegmentSoftLimit, Batch: Batch{State: confirmed}}
 	p.State.ThreadID, p.State.TurnID = doc.ThreadID, doc.TurnID
 	if doc.Version == Version {
 		p.State.DocumentVersion = Version
@@ -117,6 +137,10 @@ func Plan(doc Document, confirmed State, nowMS int64) (Batch, error) {
 		if state.Kind != "" && state.Kind != item.Kind {
 			return Batch{}, errors.New("COT item changed kind")
 		}
+		open := (state.Message.Segment == p.State.Segment && state.Message.ReasoningStarted && !state.Message.ReasoningEnded) ||
+			(state.Note.Segment == p.State.Segment && state.Note.ReasoningStarted && !state.Note.ReasoningEnded) ||
+			(state.Tool.Segment == p.State.Segment && state.Tool.Started && !state.Tool.Ended)
+		firstEvent, eventCount, timestamp := len(p.Events), p.State.EventCount, p.State.LastTimestampMS
 		state.Kind = item.Kind
 		complete := false
 		if item.Kind == "message" {
@@ -124,21 +148,35 @@ func Plan(doc Document, confirmed State, nowMS int64) (Batch, error) {
 		} else {
 			complete = p.tool(item, terminal, &state)
 		}
+		if !complete && !open && p.State.EventCount >= SegmentSoftLimit {
+			// Keep a newly started item together when the segment is full.
+			// An already streaming item can resume from its confirmed prefix.
+			p.Events = p.Events[:firstEvent]
+			p.State.EventCount, p.State.LastTimestampMS = eventCount, timestamp
+			p.Rollover = true
+			return p.Batch, nil
+		}
 		p.State.Items[item.ID] = state
 		if !complete {
 			if len(p.Events) == 0 {
+				if p.State.EventCount >= SegmentSoftLimit {
+					p.Rollover = true
+					return p.Batch, nil
+				}
 				return Batch{}, errors.New("cannot encode COT item event")
 			}
 			return p.Batch, nil
 		}
 	}
 	if terminal {
+		p.eventLimit = SegmentHardLimit - 1
 		// Legacy phase-less messages may disappear from process history when
 		// selected as the final reply. Close any already-visible open entities;
 		// an absent tool is never invented as successful during this closure.
-		if !p.closeAbsent(seen) {
+		if !p.closeAbsent(seen) && p.State.EventCount < p.eventLimit {
 			return p.Batch, nil
 		}
+		p.eventLimit = SegmentHardLimit
 		event, content := "RUN_FINISHED", p.runContent("done")
 		if doc.Status == "interrupted" {
 			content = p.runContent("interrupted")
@@ -157,7 +195,7 @@ func Plan(doc Document, confirmed State, nowMS int64) (Batch, error) {
 func (p *planner) runContent(status string) map[string]any {
 	threadScope := p.doc
 	threadScope.TurnID = ""
-	c := map[string]any{"threadId": StableID(threadScope, "thread", "", 0), "runId": StableID(p.doc, "run", "", 0)}
+	c := map[string]any{"threadId": StableID(threadScope, "thread", "", 0), "runId": p.segmentID("run", "", 0)}
 	if status != "" {
 		c["status"] = status
 	}
@@ -200,8 +238,16 @@ func (p *planner) closeAbsent(seen map[string]bool) bool {
 	return true
 }
 
+func (p *planner) segmentID(kind, item string, generation int) string {
+	doc := p.doc
+	if p.State.Segment > 0 {
+		kind = fmt.Sprintf("%s:%d", kind, p.State.Segment)
+	}
+	return StableID(doc, kind, item, generation)
+}
+
 func (p *planner) emit(kind string, content map[string]any, observedMS int64) bool {
-	if len(p.Events) >= feishu.MaxCOTEvents || p.State.LastTimestampMS == math.MaxInt64 {
+	if len(p.Events) >= feishu.MaxCOTEvents || p.State.EventCount >= p.eventLimit || p.State.LastTimestampMS == math.MaxInt64 {
 		return false
 	}
 	ts := max(observedMS, p.State.LastTimestampMS+1)
@@ -216,6 +262,7 @@ func (p *planner) emit(kind string, content map[string]any, observedMS int64) bo
 	}
 	p.Events = append(p.Events, e)
 	p.State.LastTimestampMS = ts
+	p.State.EventCount++
 	return true
 }
 
@@ -224,14 +271,26 @@ func (p *planner) message(itemID, text string, ts int64, final bool, state *Mess
 		return false
 	}
 	target := messageTarget(text, state.Generation)
+	if state.Segment != p.State.Segment {
+		if target == state.Text {
+			return true
+		}
+		previous := *state
+		*state = MessageState{Generation: previous.Generation, Segment: p.State.Segment, Text: previous.Text}
+		if !strings.HasPrefix(target, previous.Text) {
+			state.Generation++
+			state.Text = ""
+			target = messageTarget(text, state.Generation)
+		}
+	}
 	if state.Started && (!strings.HasPrefix(target, state.Text) || state.Ended && target != state.Text) {
 		if !p.closeMessage(itemID, ts, state) {
 			return false
 		}
-		*state = MessageState{Generation: state.Generation + 1}
+		*state = MessageState{Generation: state.Generation + 1, Segment: p.State.Segment}
 		target = messageTarget(text, state.Generation)
 	}
-	id := StableID(p.doc, "message", itemID, state.Generation)
+	id := p.segmentID("message", itemID, state.Generation)
 	if !state.ReasoningStarted {
 		if !p.emit("REASONING_START", map[string]any{"messageId": id}, ts) {
 			return false
@@ -259,7 +318,10 @@ func (p *planner) message(itemID, text string, ts int64, final bool, state *Mess
 }
 
 func (p *planner) closeMessage(itemID string, ts int64, state *MessageState) bool {
-	id := StableID(p.doc, "message", itemID, state.Generation)
+	if state.Segment != p.State.Segment {
+		return true
+	}
+	id := p.segmentID("message", itemID, state.Generation)
 	if state.Started && !state.Ended {
 		if !p.emit("REASONING_MESSAGE_END", map[string]any{"messageId": id}, ts) {
 			return false
@@ -285,7 +347,7 @@ func messageTarget(text string, generation int) string {
 // textChunk budgets the actual doubly encoded wire event, including JSON HTML
 // escaping and UTF-8. Only the accepted prefix is recorded in confirmed state.
 func (p *planner) textChunk(kind, idField, id, textField, text string, ts int64) string {
-	if len(p.Events) >= feishu.MaxCOTEvents {
+	if len(p.Events) >= feishu.MaxCOTEvents || p.State.EventCount >= p.eventLimit {
 		return ""
 	}
 	runes := []rune(text)
@@ -340,41 +402,60 @@ func (p *planner) tool(item Item, terminal bool, state *ItemState) bool {
 			return false
 		}
 	}
-	id := StableID(p.doc, "tool", item.ID, 0)
-	if !state.Tool.Started {
+	title := state.Tool.Title
+	if title == "" {
+		title = item.Title
+	}
+	var content map[string]any
+	var result string
+	if status != "inProgress" {
+		result = toolResult(item.Title, status)
+		content = map[string]any{"role": "tool", "content": result}
+		if p.doc.Version == Version {
+			content = p.detailedToolResult(item, status, title)
+			// Keep logical result comparison stable across physical messages.
+			encoded, _ := json.Marshal(content)
+			result = string(encoded)
+		}
+	}
+	newSegment := state.Tool.Started && state.Tool.Segment != p.State.Segment
+	if newSegment {
+		if status == "inProgress" {
+			if syncSummary {
+				return p.message("tool-note:"+item.ID, summaryPrefix+item.Title, item.TimestampMS, true, &state.Note)
+			}
+			return true
+		}
+		if state.Tool.Result == result {
+			return true
+		}
+	}
+	id := p.segmentID("tool", item.ID, 0)
+	if !state.Tool.Started || newSegment {
 		icon := item.Icon
 		if icon == "" {
 			icon = "default"
 		}
-		title := item.Title
+		wireTitle := title
 		if p.doc.Version == LegacyVersion && status == "failed" {
-			title += " · 执行失败"
+			wireTitle += " · 执行失败"
 		}
-		name := title
+		name := wireTitle
 		if p.doc.Version == Version {
 			name = item.ToolName
 			if name == "" {
 				name = "tool"
 			}
 		}
-		if !p.emit("TOOL_CALL_START", map[string]any{"toolCallId": id, "toolCallName": name, "title": title, "icon": icon}, item.TimestampMS) {
+		if !p.emit("TOOL_CALL_START", map[string]any{"toolCallId": id, "toolCallName": name, "title": wireTitle, "icon": icon}, item.TimestampMS) {
 			return false
 		}
-		state.Tool.Started, state.Tool.Title = true, item.Title
+		state.Tool.Started, state.Tool.Title, state.Tool.Segment = true, title, p.State.Segment
+		state.Tool.Args, state.Tool.Ended = false, false
 	}
-	if !state.Tool.Args {
-		// This is intentionally an empty display payload, never native inputs.
-		if !p.emit("TOOL_CALL_ARGS", map[string]any{"toolCallId": id, "delta": "{}"}, item.TimestampMS) {
-			return false
-		}
-		state.Tool.Args = true
-	}
-	if !state.Tool.Ended {
-		// END ends parameter streaming; RESULT alone confirms terminal display.
-		if !p.emit("TOOL_CALL_END", map[string]any{"toolCallId": id}, item.TimestampMS) {
-			return false
-		}
-		state.Tool.Ended = true
+	// END ends parameter streaming; RESULT alone confirms terminal display.
+	if !p.closeToolArguments(item.ID, item.TimestampMS, &state.Tool) {
+		return false
 	}
 	if status == "inProgress" {
 		if state.Tool.Title != item.Title || hasSummary {
@@ -382,16 +463,8 @@ func (p *planner) tool(item Item, terminal bool, state *ItemState) bool {
 		}
 		return true
 	}
-	result := toolResult(item.Title, status)
-	content := map[string]any{"messageId": StableID(p.doc, "result", item.ID, 0), "toolCallId": id, "role": "tool", "content": result}
-	if p.doc.Version == Version {
-		content = p.detailedToolResult(item, status, state.Tool.Title)
-		// Compare all rendered fields, including a newly available exit code or
-		// duration. The legacy state retains its historical text-only value.
-		encoded, _ := json.Marshal(content)
-		result = string(encoded)
-	}
 	if state.Tool.Result != result {
+		content["messageId"], content["toolCallId"] = p.segmentID("result", item.ID, 0), id
 		if !p.emit("TOOL_CALL_RESULT", content, item.TimestampMS) {
 			return false
 		}

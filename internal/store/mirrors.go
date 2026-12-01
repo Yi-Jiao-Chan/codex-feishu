@@ -279,7 +279,19 @@ func (s *Store) StageSnapshot(ctx context.Context, host, thread string, docs []M
 				}
 			}
 			if mirrorCardEqual(old, m.Card) && old.Terminal == m.Terminal && old.Retired == m.Retired {
-				continue
+				if !m.Terminal && m.ProjectionVersion != 0 && old.State == "confirmed" {
+					var legacyRecovery bool
+					if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM cot_deliveries
+					 WHERE host_id=? AND thread_id=? AND mirror_key=? AND completed=0
+					   AND json_extract(state_json,'$.legacy_recovery')=1)`, host, thread, m.Key).Scan(&legacyRecovery); err != nil {
+						return err
+					}
+					if !legacyRecovery {
+						continue
+					}
+				} else {
+					continue
+				}
 			}
 			// Replay provenance belongs to the first observation. Reconnect
 			// must not replace a live event's decision, or create a new one.
@@ -556,7 +568,7 @@ func (s *Store) ClaimMirrorWithMentions(ctx context.Context, host, thread, key s
 	}
 	if err == nil && isCOT {
 		a.COTPayloadHash = cotPayloadHash(a.COTEvents, a.COTState)
-		err = mirrorWriteOne(ctx, tx, `UPDATE outbound_attempts SET cot_step=?,cot_id=?,cot_events_json=?,cot_state_json=?,cot_state_before=?,cot_caught_up=?,cot_payload_hash=? WHERE attempt_id=?`, a.COTStep, a.COTID, a.COTEvents, a.COTState, a.COTStateBefore, a.COTCaughtUp, a.COTPayloadHash, a.ID)
+		err = mirrorWriteOne(ctx, tx, `UPDATE outbound_attempts SET cot_step=?,cot_id=?,cot_events_json=?,cot_state_json=?,cot_state_before=?,cot_caught_up=?,cot_payload_hash=?,cot_event_count=json_array_length(?) WHERE attempt_id=?`, a.COTStep, a.COTID, a.COTEvents, a.COTState, a.COTStateBefore, a.COTCaughtUp, a.COTPayloadHash, a.COTEvents, a.ID)
 	}
 	if err == nil {
 		a.CardHash = cardHash(a.Card)

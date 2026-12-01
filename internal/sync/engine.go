@@ -454,7 +454,8 @@ func (e Engine) renderSnapshot(thread string, turns []codexclient.Turn, receipts
 			}
 		}
 		body := finalBody(turn)
-		suppressInterruptedEmptyFallback := turn.Status == "interrupted" && previousCOT && previousProgress.RemoteID != "" && strings.TrimSpace(body) == ""
+		suppressInterruptedEmptyFallback := turn.Status == "interrupted" && previousCOT &&
+			(previousProgress.RemoteID != "" || previousProgress.DeliveredRevision > 0) && strings.TrimSpace(body) == ""
 		if turn.Status != "inProgress" && !suppressInterruptedEmptyFallback && !(turn.Status == "completed" && asyncOnly[turn.ID] && strings.TrimSpace(body) == "") {
 			if strings.TrimSpace(body) == "" {
 				body = emptyResult(turn.Status)

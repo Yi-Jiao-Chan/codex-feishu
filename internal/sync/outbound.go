@@ -259,11 +259,15 @@ func (o Outbound) claimAndDispatch(ctx context.Context, host, thread string, m s
 			remoteID = a.TargetMessageID
 		case "complete":
 			doc, _, err := cot.Parse(a.Card)
+			var next cot.State
+			if err == nil {
+				err = json.Unmarshal([]byte(a.COTState), &next)
+			}
 			if err != nil {
 				sendErr = err
 			} else {
 				reason := "error"
-				if doc.Status == "completed" {
+				if doc.Status == "completed" || next.ClosingSegment {
 					reason = "done"
 				}
 				sendErr = gateway.CompleteCOT(leaseCtx, a.TargetMessageID, a.COTID, reason)

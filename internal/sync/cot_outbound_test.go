@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"reflect"
 	"strings"
 	"testing"
@@ -18,6 +19,17 @@ type cotOutboundCall struct {
 	step, chat, origin, message, cot, reason string
 	inThread                                 bool
 	events                                   []feishu.COTEvent
+}
+
+type segmentedCOTGateway struct {
+	*cotOutboundGateway
+	created int
+}
+
+func (g *segmentedCOTGateway) CreateCOT(ctx context.Context, chat, origin string, inThread bool) (feishu.COTMessage, error) {
+	err := g.recordCOT(ctx, cotOutboundCall{step: "create", chat: chat, origin: origin, inThread: inThread})
+	g.created++
+	return feishu.COTMessage{COTID: fmt.Sprintf("cot_segment_%d", g.created), MessageID: fmt.Sprintf("om_segment_%d", g.created)}, err
 }
 
 type cotOutboundGateway struct {
@@ -213,6 +225,88 @@ func (f *cotOutboundFixture) drain(t *testing.T) {
 		}
 	}
 	t.Fatal("COT outbound did not settle")
+}
+
+func TestCOTRolloverUsesNativeSegmentsAndSameReplyTarget(t *testing.T) {
+	ctx := context.Background()
+	for _, topic := range []bool{false, true} {
+		t.Run(fmt.Sprint(topic), func(t *testing.T) {
+			f := newCOTOutboundFixture(t, topic, "first public progress")
+			g := &segmentedCOTGateway{cotOutboundGateway: f.g}
+			f.o.Gateway = g
+			for n := range 275 {
+				f.turn.Items = append(f.turn.Items, codexclient.Item{ID: fmt.Sprintf("tool-%d", n),
+					Type: "commandExecution", Status: "completed", Command: "go test ./fixture"})
+			}
+			f.turn.Items = append(f.turn.Items, agent("late", "progress beyond the first segment", "commentary"))
+			apply(t, f.e, 201, false, f.turn)
+			f.dispatch(t, "create")
+			for {
+				r := f.dispatch(t, "append")
+				attempt, err := f.e.Store.MirrorAttempt(ctx, r.AttemptID)
+				if err != nil {
+					t.Fatal(err)
+				}
+				events := f.g.cotCalls[len(f.g.cotCalls)-1].events
+				if events[len(events)-1].EventType == "RUN_FINISHED" {
+					if attempt.TargetMessageID != "om_segment_1" {
+						t.Fatal("rollover closed another message")
+					}
+					break
+				}
+				if len(f.g.cotCalls) > 40 {
+					t.Fatal("long turn did not roll over")
+				}
+			}
+			f.dispatch(t, "complete")
+			f.recover(t) // Restart between completing the old segment and creating the next.
+			f.drain(t)
+			f.terminal(t)
+			f.drain(t)
+			counts := map[string]int{}
+			results := map[string]bool{}
+			starts, finishes, late := 0, 0, 0
+			parent := f.g.cotCalls[0].origin
+			for _, call := range f.g.cotCalls {
+				if call.step == "create" && (call.origin != parent || call.inThread != topic) {
+					t.Fatal("continuation escaped the original reply target")
+				}
+				if call.step == "complete" && call.reason != "done" {
+					t.Fatal("segment completed as a failure")
+				}
+				counts[call.message] += len(call.events)
+				for _, event := range call.events {
+					switch event.EventType {
+					case "RUN_STARTED":
+						starts++
+					case "RUN_FINISHED":
+						finishes++
+					case "TOOL_CALL_RESULT":
+						var result struct {
+							ToolCallID string `json:"toolCallId"`
+						}
+						if err := json.Unmarshal([]byte(event.Content), &result); err != nil || result.ToolCallID == "" || results[result.ToolCallID] {
+							t.Fatal("tool result replayed", err)
+						}
+						results[result.ToolCallID] = true
+					}
+					if strings.Contains(event.Content, "progress beyond the first segment") {
+						if call.message != "om_segment_2" {
+							t.Fatal("late progress was appended to the exhausted segment")
+						}
+						late++
+					}
+				}
+			}
+			if g.created != 2 || starts != 2 || finishes != 2 || late != 1 || counts["om_segment_1"] > cot.SegmentHardLimit ||
+				counts["om_segment_2"] > cot.SegmentHardLimit || len(results) != 276 {
+				t.Fatal("bad rollover counts", g.created, starts, finishes, late, counts, len(results))
+			}
+			if len(f.g.writes) != 2 || !strings.Contains(f.g.writes[1].Card, "synthetic final answer") {
+				t.Fatal("segment rotation interfered with the final reply")
+			}
+		})
+	}
 }
 
 func TestCOTOutboundToolDetailsSurvivePersistenceAndRestart(t *testing.T) {

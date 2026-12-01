@@ -2,6 +2,7 @@ package cot
 
 import (
 	"encoding/json"
+	"fmt"
 	"reflect"
 	"strings"
 	"testing"
@@ -56,6 +57,59 @@ func eventContent(t *testing.T, event feishu.COTEvent) map[string]any {
 		t.Fatal(err)
 	}
 	return content
+}
+
+func TestCOTRolloverCarriesOnlyUnsentTextAndLaterToolResult(t *testing.T) {
+	items := make([]Item, 0, 225)
+	for n := range 223 {
+		items = append(items, publicTool(fmt.Sprint(n), "completed"))
+	}
+	items = append(items, publicTool("pending-tool", "inProgress"), publicMessage("stream", "already displayed: "))
+	doc := fixtureDocument("inProgress", items...)
+	var state State
+	for {
+		batch := checkedPlan(t, doc, state)
+		state = batch.State
+		if batch.CaughtUp {
+			break
+		}
+	}
+	if state.EventCount != 899 {
+		t.Fatalf("unexpected initial budget %d", state.EventCount)
+	}
+	doc.Items[224].Text += strings.Repeat("续", 4000)
+	first := checkedPlan(t, doc, state)
+	if first.State.EventCount != SegmentSoftLimit || len(first.Events) != 1 {
+		t.Fatal("expected one final native text chunk in the old segment")
+	}
+	boundary := checkedPlan(t, doc, first.State)
+	if !boundary.Rollover || len(boundary.Events) != 0 {
+		t.Fatal("planner emitted events past its soft budget")
+	}
+	closing, err := CloseSegment(doc, boundary.State, 2000)
+	if err != nil || !closing.State.SegmentFinished || closing.State.EventCount > SegmentHardLimit {
+		t.Fatal("could not close old segment within the hard budget", err)
+	}
+	state = closing.State.NextSegment(doc)
+	doc.Items[223].Status = "completed"
+	after := checkedPlan(t, doc, state)
+	var text string
+	results := 0
+	for _, event := range after.Events {
+		switch event.EventType {
+		case "REASONING_MESSAGE_CONTENT":
+			text += eventContent(t, event)["delta"].(string)
+		case "TOOL_CALL_RESULT":
+			results++
+		}
+	}
+	if !after.CaughtUp || text != strings.TrimPrefix(doc.Items[224].Text, first.State.Items["stream"].Message.Text) || results != 1 {
+		t.Fatal("continuation duplicated acknowledged text or lost the pending tool result")
+	}
+	again := checkedPlan(t, doc, after.State)
+	if !again.CaughtUp || len(again.Events) != 0 {
+		t.Fatal("an identical snapshot repeated continuation events")
+	}
 }
 
 func TestDocumentMarkerRoundTripAndInvalidNativeDocumentNeverFallsBack(t *testing.T) {
