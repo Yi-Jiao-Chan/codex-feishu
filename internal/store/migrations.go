@@ -5,7 +5,7 @@ import (
 	"errors"
 )
 
-const SchemaVersion = 39
+const SchemaVersion = 40
 
 const LegacyAdoptionSchema = `
 CREATE TABLE legacy_adoptions (
@@ -574,6 +574,20 @@ ALTER TABLE outbound_attempts ADD COLUMN platform_thread_id TEXT NOT NULL DEFAUL
 	}
 	if version < 39 {
 		if _, err = tx.Exec(groupOperatorSchema + "PRAGMA user_version=39;"); err != nil {
+			return err
+		}
+	}
+	if version < 40 {
+		var present int
+		if err = tx.QueryRow(`SELECT COUNT(*) FROM pragma_table_info('m0_receipts') WHERE name='sender_id'`).Scan(&present); err != nil {
+			return err
+		}
+		if present == 0 {
+			if _, err = tx.Exec(`ALTER TABLE m0_receipts ADD COLUMN sender_id TEXT NOT NULL DEFAULT ''`); err != nil {
+				return err
+			}
+		}
+		if _, err = tx.Exec("PRAGMA user_version=40"); err != nil {
 			return err
 		}
 	}

@@ -738,12 +738,12 @@ func (s *Store) MaterializeCreation(ctx context.Context, draft string) (Binding,
 	if d.ExistingTarget != "" {
 		reply = d.SourceMessageID
 	}
-	r := Receipt{ID: ID(), AppID: i.AppID, MessageID: d.SourceMessageID, ReplyMessageID: reply, ThreadID: i.NativeThreadID, ChatID: chat, Body: i.Body, ActionToken: ID(), State: "received"}
+	r := Receipt{ID: ID(), AppID: i.AppID, MessageID: d.SourceMessageID, ReplyMessageID: reply, ThreadID: i.NativeThreadID, ChatID: chat, Body: i.Body, ActionToken: ID(), State: "received", SenderID: d.CreatorID}
 	if len(d.Attachments) > 0 {
 		r.State = "collecting"
 	}
 	r.ClientID = "cfb-" + r.ID
-	insert, err := tx.ExecContext(ctx, `INSERT INTO m0_receipts(id,app_id,message_id,reply_message_id,thread_id,chat_id,body,client_id,state,action_token) VALUES(?,?,?,?,?,?,?,?,?,?) ON CONFLICT(app_id,message_id) DO NOTHING`, r.ID, r.AppID, r.MessageID, r.ReplyMessageID, r.ThreadID, r.ChatID, r.Body, r.ClientID, r.State, r.ActionToken)
+	insert, err := tx.ExecContext(ctx, `INSERT INTO m0_receipts(id,app_id,message_id,reply_message_id,thread_id,chat_id,body,client_id,state,action_token,sender_id) VALUES(?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(app_id,message_id) DO NOTHING`, r.ID, r.AppID, r.MessageID, r.ReplyMessageID, r.ThreadID, r.ChatID, r.Body, r.ClientID, r.State, r.ActionToken, r.SenderID)
 	if err != nil {
 		return b, r, err
 	}
@@ -751,7 +751,7 @@ func (s *Store) MaterializeCreation(ctx context.Context, draft string) (Binding,
 	if err != nil {
 		return b, r, err
 	}
-	if err = tx.QueryRowContext(ctx, `SELECT id,client_id,action_token,state,thread_id,chat_id,reply_message_id FROM m0_receipts WHERE app_id=? AND message_id=?`, i.AppID, d.SourceMessageID).Scan(&r.ID, &r.ClientID, &r.ActionToken, &r.State, &r.ThreadID, &r.ChatID, &r.ReplyMessageID); err != nil {
+	if err = tx.QueryRowContext(ctx, `SELECT id,client_id,action_token,state,thread_id,chat_id,reply_message_id,sender_id FROM m0_receipts WHERE app_id=? AND message_id=?`, i.AppID, d.SourceMessageID).Scan(&r.ID, &r.ClientID, &r.ActionToken, &r.State, &r.ThreadID, &r.ChatID, &r.ReplyMessageID, &r.SenderID); err != nil {
 		return b, r, err
 	}
 	if r.ThreadID != i.NativeThreadID || r.ChatID != chat || r.ReplyMessageID != reply {

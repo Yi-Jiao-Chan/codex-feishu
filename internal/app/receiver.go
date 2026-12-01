@@ -15,6 +15,7 @@ import (
 	"codex-feishu/internal/config"
 	"codex-feishu/internal/creation"
 	"codex-feishu/internal/feishu"
+	"codex-feishu/internal/rules"
 	"codex-feishu/internal/store"
 	"codex-feishu/internal/submissions"
 	"codex-feishu/internal/verification"
@@ -38,22 +39,23 @@ type InboundCommand struct {
 // bounded; thread actors consume committed receipts after their claims.
 // There is intentionally no Native field or client policy configuration.
 type Receiver struct {
-	Store               *store.Store
-	Config              config.Config
-	BotID               string
-	IsOneToOneGroup     func(context.Context, string, string) (bool, error)
-	Wake                func(string)
-	Command             func(context.Context, InboundCommand) error
-	Create              func(context.Context, creation.Inbound) (bool, error)
-	CreationAction      func(context.Context, string, string, string, string, int64, string, map[string]any, map[string]any) error
-	ModelSettingsAction func(context.Context, store.SubmissionScope, string, string, string, string, int64, string, map[string]any) (string, error)
-	InteractionAction   func(context.Context, store.SubmissionScope, string, []string, string, string, string, int64, string, map[string]any) (string, error)
-	TaskAction          func(context.Context, string, string, string, string, int64) (string, error)
-	ActionAllowed       func(string) bool
-	BeginBound          func(context.Context, store.Binding, string) (context.Context, func(), error)
-	Notice              func(string)
-	Verification        *verification.Manager
-	VerificationGroups  *verification.GroupManager
+	Store                *store.Store
+	Config               config.Config
+	BotID                string
+	IsOneToOneGroup      func(context.Context, string, string) (bool, error)
+	Wake                 func(string)
+	Command              func(context.Context, InboundCommand) error
+	Create               func(context.Context, creation.Inbound) (bool, error)
+	CreationAction       func(context.Context, string, string, string, string, int64, string, map[string]any, map[string]any) error
+	ModelSettingsAction  func(context.Context, store.SubmissionScope, string, string, string, string, int64, string, map[string]any) (string, error)
+	InteractionAction    func(context.Context, store.SubmissionScope, string, []string, string, string, string, int64, string, map[string]any) (string, error)
+	TaskAction           func(context.Context, string, string, string, string, int64) (string, error)
+	ActionAllowed        func(string) bool
+	BeginBound           func(context.Context, store.Binding, string) (context.Context, func(), error)
+	Notice               func(string)
+	Verification         *verification.Manager
+	VerificationGroups   *verification.GroupManager
+	NotificationDefaults *rules.Policy
 }
 
 func (r *Receiver) notice(code string) {
@@ -206,8 +208,9 @@ func (r *Receiver) Message(parent context.Context, e *im.P2MessageReceiveV1) err
 	if bindingErr != nil && !errors.Is(bindingErr, sql.ErrNoRows) {
 		return bindingErr
 	}
+	ordinary := !unsupported && !strings.HasPrefix(text, "/")
 	operator := r.Config.Operator(user)
-	if !operator && bound && (botMentioned || standalone) && !unsupported && !strings.HasPrefix(text, "/") {
+	if !operator && bound && (botMentioned || standalone) && ordinary {
 		operator, err = r.Store.GroupOperator(ctx, r.Config.Host.ID, r.Config.Feishu.AppID, ptr(msg.ChatId), user)
 		if err != nil {
 			return err
@@ -241,7 +244,29 @@ func (r *Receiver) Message(parent context.Context, e *im.P2MessageReceiveV1) err
 	}
 	fields := strings.Fields(text)
 	explicitCreation := len(fields) > 0 && (fields[0] == "/new" || fields[0] == creation.ThreadSessionCommand)
-	if !unsupported && (!hasResources || ptr(msg.MessageType) == "post") && r.Create != nil && (topics == 0 || explicitCreation || r.Config.Creation.QuickStartDirectory != "") {
+	canCreate := !unsupported && (!hasResources || ptr(msg.MessageType) == "post") && r.Create != nil && (topics == 0 || explicitCreation || r.Config.Creation.QuickStartDirectory != "")
+	if r.NotificationDefaults != nil && !unsupported && (ordinary || explicitCreation) &&
+		cards.ValidMentionID(user) && !commandContains(r.Config.Notifications.TargetOpenIDs, user) {
+		inputAllowed := operator && bound && ordinary
+		if !inputAllowed && canCreate {
+			inputAllowed = explicitCreation && operator || ordinary && chatType == "group" && operator
+			if ordinary && chatType == "group" && !operator && botMentioned && r.Config.Creation.QuickStartDirectory != "" {
+				inputAllowed, err = r.Store.GroupOperator(ctx, r.Config.Host.ID, r.Config.Feishu.AppID, ptr(msg.ChatId), user)
+				if err != nil {
+					return err
+				}
+			}
+		}
+		if inputAllowed {
+			// Native events have second precision. The default is known before
+			// this input can start a round, including when it finishes immediately.
+			at := time.Unix(0, ingressStarted).Truncate(time.Second)
+			if _, err := r.Store.InitNotificationPolicyAt(ctx, r.Config.Feishu.AppID, user, *r.NotificationDefaults, at); err != nil {
+				return err
+			}
+		}
+	}
+	if canCreate {
 		handled, err := r.Create(ctx, creation.Inbound{MessageID: ptr(msg.MessageId), ChatID: ptr(msg.ChatId), ChatType: chatType, UserID: user, Text: text, Parts: content.Parts, RootID: sourceRoot, PlatformThreadID: sourceThread, Bound: bound, Topic: sourceRoot != "", Mentioned: botMentioned && !standalone})
 		if errors.Is(err, creation.ErrTaskTooLong) || errors.Is(err, store.ErrAttachmentLimit) || errors.Is(err, creation.ErrQuickStartDirectory) || errors.Is(err, creation.ErrTopicAlreadyBound) || errors.Is(err, creation.ErrTopicCreationDisabled) {
 			if r.Command == nil {
@@ -333,7 +358,7 @@ func (r *Receiver) Message(parent context.Context, e *im.P2MessageReceiveV1) err
 		}
 		return err
 	}
-	_, _, err = r.Store.ReceiveSubmissionInput(ctx, scope, store.Receipt{AppID: scope.AppID, MessageID: ptr(msg.MessageId), ThreadID: b.ThreadID, ChatID: b.ChatID, Body: text, SourceRootID: sourceRoot, SourceThreadID: sourceThread})
+	_, _, err = r.Store.ReceiveSubmissionInput(ctx, scope, store.Receipt{AppID: scope.AppID, MessageID: ptr(msg.MessageId), ThreadID: b.ThreadID, ChatID: b.ChatID, Body: text, SourceRootID: sourceRoot, SourceThreadID: sourceThread, SenderID: user})
 	if err == nil {
 		// Replays wake recovery after a receipt committed just before disconnect.
 		r.wake(b.ThreadID)

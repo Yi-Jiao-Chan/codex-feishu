@@ -79,7 +79,7 @@ AI 回复 · Codex · 16:22
 3. **按 turn 聚合过程，不按 agentMessage 或工具逐条发消息。** 每轮最多创建一张过程卡，保存 message ID；公开 commentary / partial_answer 和工具摘要更新原卡，合并窗口内变化，最短更新间隔 2 秒。简短状态作为折叠入口，完整公开记录与工具组保留在展开内容中，避免摘要重复；接收时间仅以 HH:MM 放在正文末尾。
 4. item completed / 原生完整快照纠正公开增量。相同卡片内容不 PATCH；所有发送和更新由线程 actor 串行处理；完成后不接受迟到进度覆盖。
 5. turn 终结将过程卡压缩成完成 / 失败 / 停止状态。按原生 phase=final_answer 聚合最终正文，**另发一张最终结果卡**；无 phase 的历史模型兼容最后一条公开 agentMessage，不把明确 commentary 当最终答案。正文过长才分片。
-6. 最终结果投递成功后，原飞书输入的 reaction 转为完成；按 07 决定是否 @。过程卡不 @，原消息 reaction 不代替最终结果提醒。
+6. 最终结果投递成功后，原飞书输入的 reaction 转为完成，最终回复按 [通知策略](07-rules-and-notifications.md#提醒决策与送达) @ 对应发起人。过程卡不 @，原消息 reaction 不代替最终结果提醒。
 
 隐藏 reasoning 的 summaryTextDelta、summaryPartAdded、textDelta 不唤醒公开历史读取；这些增量不进入飞书展示。轮次开始/结束、公开消息增量、item 生命周期、队列及审批/问答事件仍正常唤醒，原生事件观察器也继续接收全部事件。周期完整对账继续补偿事件缺失。
 

@@ -278,8 +278,12 @@ func (e Engine) renderSnapshot(thread string, turns []codexclient.Turn, receipts
 	turns = copyTurns
 
 	byClient := make(map[string]store.Receipt, len(receipts))
+	senderByReply := make(map[string]string)
 	for _, r := range receipts {
 		byClient[r.ClientID] = r
+		if cards.ValidMentionID(r.SenderID) {
+			senderByReply[r.ReplyID()] = r.SenderID
+		}
 	}
 	existing := make(map[string]store.Mirror, len(old))
 	byTurn := make(map[string][]store.Mirror)
@@ -455,7 +459,14 @@ func (e Engine) renderSnapshot(thread string, turns []codexclient.Turn, receipts
 			if strings.TrimSpace(body) == "" {
 				body = emptyResult(turn.Status)
 			}
-			budget, err := finalCardBudget(e.MaxCardBytes, e.MentionTargets)
+			targets := e.MentionTargets
+			if parentID != "" {
+				targets = nil
+				if sender := senderByReply[parentID]; sender != "" {
+					targets = []string{sender}
+				}
+			}
+			budget, err := finalCardBudget(e.MaxCardBytes, targets)
 			if err != nil {
 				return snapshotPlan{}, err
 			}

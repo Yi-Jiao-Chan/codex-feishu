@@ -340,7 +340,7 @@ func (s *Service) Run(parent context.Context) error {
 		go func() { defer workers.Done(); worker.Run(ctx) }()
 	}
 	commands := &Commands{Store: s.Store, Config: s.Config, Wake: s.Wake, Now: s.Now, BeginDelivery: s.beginCommandDelivery}
-	receiver := &Receiver{Store: s.Store, Config: s.Config, BotID: s.BotID, Wake: s.Wake, Command: commands.Handle, Notice: s.Notice, Verification: s.Verification, VerificationGroups: s.VerificationGroups}
+	receiver := &Receiver{Store: s.Store, Config: s.Config, BotID: s.BotID, Wake: s.Wake, Command: commands.Handle, Notice: s.Notice, Verification: s.Verification, VerificationGroups: s.VerificationGroups, NotificationDefaults: &defaults}
 	receiver.IsOneToOneGroup = s.Gateway.IsOneToOneGroup
 	receiver.TaskAction = s.claimTask
 	receiver.InteractionAction = s.claimInteraction

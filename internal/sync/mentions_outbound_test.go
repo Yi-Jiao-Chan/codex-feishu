@@ -8,10 +8,67 @@ import (
 	"time"
 
 	"codex-feishu/internal/cards"
+	"codex-feishu/internal/codexclient"
 	"codex-feishu/internal/feishu"
 	"codex-feishu/internal/rules"
 	"codex-feishu/internal/store"
 )
+
+func TestReplyMentionsTurnInitiatorAndNativeUsesDefault(t *testing.T) {
+	ctx := context.Background()
+	e, _ := engineFixture(t)
+	bindEngine(t, e)
+	event := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
+	p, _ := rules.DefaultPolicy("UTC")
+	const owner, member, steerer = "ou_default", "ou_member", "ou_steerer"
+	for _, id := range []string{owner, member, steerer} {
+		if _, err := e.Store.InitNotificationPolicyAt(ctx, "app", id, p, event.Add(-time.Minute)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	received := func(itemID, id string) codexclient.Item {
+		t.Helper()
+		r, fresh, err := e.Store.Claim(ctx, store.Receipt{AppID: "app", MessageID: "message-" + itemID, ThreadID: "thread", ChatID: "chat", SenderID: id})
+		if err != nil || !fresh {
+			t.Fatalf("claiming input: %v", err)
+		}
+		human := input(itemID, "request")
+		human.ClientID = &r.ClientID
+		return human
+	}
+	cases := []struct {
+		id, want string
+		items    []codexclient.Item
+	}{
+		{"feishu", member, []codexclient.Item{received("first", member), received("steer-one", steerer)}},
+		{"other-feishu", steerer, []codexclient.Item{received("other-first", steerer)}},
+		{"native", owner, []codexclient.Item{input("native-first", "App or CLI input"), received("steer-two", member)}},
+		{"older-feishu", "", []codexclient.Item{received("legacy-first", "")}},
+	}
+	var turns []codexclient.Turn
+	completed := event.Unix()
+	for _, tc := range cases {
+		turns = append(turns, codexclient.Turn{ID: tc.id, Status: "completed", CompletedAt: &completed, Items: append(tc.items, agent("answer-"+tc.id, "public result", "final_answer"))})
+	}
+	apply(t, e, event.UnixMilli()+1000, false, turns...)
+	options := store.MentionOptions{Enabled: true, Targets: []string{owner}}
+	if err := e.Store.ScheduleMentions(ctx, "host", "thread", options); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range cases {
+		decisions, err := e.Store.MentionDecisions(ctx, "host", "thread", mirrorKey("final", tc.id, "0"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if tc.want == "" {
+			if len(decisions) != 0 {
+				t.Fatal("old input without sender was attributed to another person", decisions)
+			}
+		} else if len(decisions) != 1 || decisions[0].OpenID != tc.want || decisions[0].State != "eligible" {
+			t.Fatalf("turn %s: want %s, got %+v", tc.id, tc.want, decisions)
+		}
+	}
+}
 
 type mentionMembership struct {
 	s     *store.Store
@@ -50,20 +107,25 @@ func (g *mentionMembership) MemberIDs(ctx context.Context, chat string) ([]strin
 func mentionOutboundFixture(t *testing.T) (*store.Store, string, *outboundGateway, *mentionMembership, Outbound, time.Time) {
 	t.Helper()
 	ctx := context.Background()
-	s, path, _ := outboundFixture(t, "final")
+	s, path, m := outboundFixture(t, "final")
 	event := time.Date(2026, 10, 12, 10, 0, 0, 0, time.UTC)
-	base := cards.Message("AI", "Codex", `public result <at id="all"></at>`)
-	if _, err := s.DB.Exec(`UPDATE mirrors SET event_type='completed',event_at=?,terminal=1,card_json=?`, event.Unix(), base); err != nil {
+	receipt, fresh, err := s.Claim(ctx, store.Receipt{AppID: "app", ThreadID: "thread", ChatID: "chat", MessageID: m.ParentMessageID, SenderID: "ou_user"})
+	if err != nil || !fresh {
 		t.Fatal(err)
 	}
-	if _, err := s.DB.Exec(`UPDATE history_watermarks SET observed_at_ms=?`, event.UnixMilli()+1000); err != nil {
+	links := []store.InputLink{{ReceiptID: receipt.ID, TurnID: m.TurnID, ItemID: "initial"}}
+	if err := s.StageSnapshot(ctx, "host", "thread", []store.Mirror{m}, links, store.Watermark{ObservedAtMS: event.UnixMilli() + 1000}); err != nil {
+		t.Fatal(err)
+	}
+	base := cards.Message("AI", "Codex", `public result <at id="all"></at>`)
+	if _, err := s.DB.Exec(`UPDATE mirrors SET event_type='completed',event_at=?,terminal=1,card_json=?`, event.Unix(), base); err != nil {
 		t.Fatal(err)
 	}
 	p, _ := rules.DefaultPolicy("UTC")
 	if _, err := s.InitNotificationPolicyAt(ctx, "app", "ou_user", p, event.Add(-time.Hour)); err != nil {
 		t.Fatal(err)
 	}
-	options := &store.MentionOptions{Enabled: true, Targets: []string{"ou_user"}}
+	options := &store.MentionOptions{Enabled: true, Targets: []string{"ou_default"}}
 	if err := s.ScheduleMentions(ctx, "host", "thread", *options); err != nil {
 		t.Fatal(err)
 	}
