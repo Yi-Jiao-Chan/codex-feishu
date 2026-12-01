@@ -5,7 +5,7 @@ import (
 	"errors"
 )
 
-const SchemaVersion = 38
+const SchemaVersion = 39
 
 const LegacyAdoptionSchema = `
 CREATE TABLE legacy_adoptions (
@@ -569,6 +569,11 @@ ALTER TABLE outbound_attempts ADD COLUMN platform_thread_id TEXT NOT NULL DEFAUL
 			return err
 		}
 		if _, err = tx.Exec("PRAGMA user_version=38"); err != nil {
+			return err
+		}
+	}
+	if version < 39 {
+		if _, err = tx.Exec(groupOperatorSchema + "PRAGMA user_version=39;"); err != nil {
 			return err
 		}
 	}

@@ -25,8 +25,25 @@ func (s *Service) authorizeCreation(ctx context.Context, t codexclient.Thread, a
 		return true, err
 	}
 	cwd := i.ExecutionDirectory()
-	if automatic || i.State != "confirmed" || t.Ephemeral || t.ParentThreadID != nil || t.ForkedFromID != nil || cwd == "" || t.CWD != cwd || !s.Config.Operator(i.CreatorID) || i.OwnerID != s.Config.Access.OwnerOpenID {
+	if automatic || i.State != "confirmed" || t.Ephemeral || t.ParentThreadID != nil || t.ForkedFromID != nil || cwd == "" || t.CWD != cwd || i.OwnerID != s.Config.Access.OwnerOpenID {
 		return true, store.ErrIneligible
+	}
+	if !s.Config.Operator(i.CreatorID) {
+		d, err := s.Store.CreationDraft(ctx, i.DraftID)
+		if err != nil {
+			return true, err
+		}
+		if d.HostID != i.HostID || d.AppID != i.AppID || d.CreatorID != i.CreatorID || d.SourceChatID != i.ChatID ||
+			d.TargetChatID != i.TargetChatID || d.FollowMode != i.FollowMode || d.WorkspaceMode != i.WorkspaceMode {
+			return true, store.ErrIneligible
+		}
+		scoped, err := s.Store.GroupQuickStartOperator(ctx, d)
+		if err != nil {
+			return true, err
+		}
+		if !scoped {
+			return true, store.ErrIneligible
+		}
 	}
 	directories := creation.DirectoryService{Roots: s.Config.Creation.AllowedRoots}
 	if choice, err := directories.Validate(ctx, i.Directory, ""); err != nil || choice.Path != i.Directory {
@@ -49,7 +66,7 @@ func (s *Service) authorizeCreation(ctx context.Context, t codexclient.Thread, a
 	if err != nil {
 		return true, err
 	}
-	if b.IntentID != i.ID || b.RootMessageID != i.RootMessageID || b.RepairRequired {
+	if b.IntentID != i.ID || b.ChatID != i.ChatID || b.RootMessageID != i.RootMessageID || b.RepairRequired {
 		return true, store.ErrConflict
 	}
 	return true, nil

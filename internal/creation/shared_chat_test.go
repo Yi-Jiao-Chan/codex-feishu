@@ -10,7 +10,55 @@ import (
 	"testing"
 
 	"codex-feishu/internal/feishu"
+	"codex-feishu/internal/store"
 )
+
+func TestScopedMemberCanStartAGroupSessionWithoutCreationCommands(t *testing.T) {
+	h := newManagerHarness(t)
+	h.m.Config.Creation.QuickStartDirectory = h.root
+	h.m.Config.Access.OperatorOpenIDs = []string{"ou_owner", "ou_creator"}
+	ctx := context.Background()
+	owner := h.m.Config.Access.OwnerOpenID
+	const chat, member = "oc_member_group", "ou_other"
+	const host, app = "host", "app"
+	_, _, err := h.s.ApplyLocalCommand(ctx, store.CommandRequest{
+		HostID: host, AppID: app, UserID: owner, OwnerOpenID: owner, Operators: []string{owner},
+		ChatID: chat, ChatType: "group", MessageID: "allow-member", Kind: "allow_group_operator", GroupOperatorOpenID: member,
+	}, h.m.now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	in := Inbound{MessageID: "grant-input", ChatType: "group", ChatID: chat, UserID: member, Mentioned: true}
+	for _, text := range []string{"/new select directory", "/thread-session separate"} {
+		in.Text = text
+		if handled, err := h.m.Receive(ctx, in); err != nil || handled {
+			t.Fatalf("scoped member could use explicit creation: handled=%t, err=%v", handled, err)
+		}
+	}
+	other := in
+	other.ChatID, other.Text = "oc_other_group", "question"
+	if handled, err := h.m.Receive(ctx, other); err != nil || handled {
+		t.Fatalf("ungranted group could create: handled=%t, err=%v", handled, err)
+	}
+	in.Text = "question in the granted group"
+	for _, id := range []string{"grant-input", "grant-followup"} {
+		in.MessageID = id
+		if handled, err := h.m.Receive(ctx, in); err != nil || !handled {
+			t.Fatal("granted group input was not retained", err)
+		}
+	}
+	h.restart()
+	h.tick()
+	h.tick()
+	b, err := h.s.BindingByChat(ctx, host, chat)
+	if err != nil || len(h.n.starts) != 1 || len(h.n.adds) != 1 || h.g.groups != 0 {
+		t.Fatal("scoped quick start failed across restart", err, h.order, h.notices)
+	}
+	receipts, err := h.s.Receipts(ctx, b.ThreadID)
+	if err != nil || len(receipts) != 2 {
+		t.Fatal("scoped quick start lost its queued inputs", err)
+	}
+}
 
 func TestQuickStartSharesOneWorkflowAcrossConcurrentMentionsAndRestart(t *testing.T) {
 	h := newManagerHarness(t)

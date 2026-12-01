@@ -36,6 +36,7 @@ type CommandRequest struct {
 	Setting, SettingValue                                        string
 	CreationEnabled                                              bool
 	OwnerOpenID                                                  string
+	GroupOperatorOpenID                                          string
 	FilePreviewEnabled                                           bool
 	PreviewAccessCode                                            string `json:"-"`
 	Operators, NotificationTargets, AllowedRoots                 []string
@@ -135,6 +136,12 @@ func (s *Store) ApplyLocalCommand(ctx context.Context, req CommandRequest, now t
 	var body, settingsCard string
 	silentReply := false
 	switch req.Kind {
+	case "allow_group_operator":
+		if !operator || req.OwnerOpenID != req.UserID || req.ChatType != "group" {
+			return CommandReply{}, false, ErrConflict
+		}
+		err = grantGroupOperator(ctx, tx, req.HostID, req.AppID, req.ChatID, req.GroupOperatorOpenID, req.UserID, now.UnixMilli())
+		body = "已授权该成员在本群及其话题中 @机器人 提交任务。"
 	case "model_settings":
 		if !operator || req.ThreadID == "" || req.SettingValue != "" || req.Setting != "" && req.Setting != "model" {
 			return CommandReply{}, false, ErrConflict

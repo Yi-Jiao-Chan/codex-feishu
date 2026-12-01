@@ -122,7 +122,7 @@ func textValue(values map[string]any, key string) string { v, _ := values[key].(
 // Receive records explicit /new drafts and authorized unbound messages.
 // It claims quick starts locally. The creation worker owns remote writes.
 func (m *Manager) Receive(ctx context.Context, in Inbound) (bool, error) {
-	if !m.Config.Creation.Enabled || !m.Config.Operator(in.UserID) {
+	if !m.Config.Creation.Enabled {
 		return false, nil
 	}
 	text := strings.TrimSpace(in.Text)
@@ -134,16 +134,27 @@ func (m *Manager) Receive(ctx context.Context, in Inbound) (bool, error) {
 	if command != "" && command != "/new" && command != ThreadSessionCommand || in.Bound && command == "" {
 		return false, nil
 	}
+	scopedQuick := false
+	if !m.Config.Operator(in.UserID) {
+		if command != "" || in.ChatType != "group" || !in.Mentioned || m.Config.Creation.QuickStartDirectory == "" {
+			return false, nil
+		}
+		var err error
+		scopedQuick, err = m.Store.GroupOperator(ctx, m.Config.Host.ID, m.Config.Feishu.AppID, in.ChatID, in.UserID)
+		if err != nil || !scopedQuick {
+			return false, err
+		}
+	}
 	allowedEntry := contains(m.Config.Creation.EntryChatIDs, in.ChatID)
 	allowedWorkgroup := contains(m.Config.Creation.WorkgroupChatIDs, in.ChatID)
 	currentTopic := in.ChatType == "group" && in.Topic && in.RootID != "" && in.PlatformThreadID != ""
 	direct := command == ThreadSessionCommand
-	ownerQuick := in.Mentioned && m.isOwner(in.UserID) && command != "/new"
-	quick := direct || in.ChatType == "group" && command == "" && m.Config.Creation.QuickStartDirectory != "" && (allowedEntry || allowedWorkgroup || ownerQuick)
+	existingChatQuick := scopedQuick || in.Mentioned && m.isOwner(in.UserID) && command != "/new"
+	quick := direct || in.ChatType == "group" && command == "" && m.Config.Creation.QuickStartDirectory != "" && (allowedEntry || allowedWorkgroup || existingChatQuick)
 	if direct && !currentTopic {
 		return false, nil
 	}
-	if in.ChatType != "p2p" && (in.ChatType != "group" || !in.Bound && !allowedEntry && !(ownerQuick && quick) && !(allowedWorkgroup && (quick || currentTopic && m.Config.Creation.TopicsEnabled))) {
+	if in.ChatType != "p2p" && (in.ChatType != "group" || !in.Bound && !allowedEntry && !(existingChatQuick && quick) && !(allowedWorkgroup && (quick || currentTopic && m.Config.Creation.TopicsEnabled))) {
 		return false, nil
 	}
 	if direct {
@@ -393,14 +404,18 @@ func (m *Manager) tickWorkflows(ctx context.Context) error {
 		return err
 	}
 	for _, d := range followers {
-		if !m.Config.Operator(d.CreatorID) {
+		scoped, err := m.scopedCreator(ctx, d)
+		if err != nil {
+			return err
+		}
+		if !m.Config.Operator(d.CreatorID) && !scoped {
 			continue
 		}
 		if d.ExistingTarget == "topic" {
-			if !m.Config.Creation.TopicsEnabled || !m.creationTopicAuthorized(ctx, d) {
+			if !m.Config.Creation.TopicsEnabled || !scoped && !m.creationTopicAuthorized(ctx, d) {
 				continue
 			}
-		} else if !m.quickStartChat(d.SourceChatID, d.CreatorID) {
+		} else if !scoped && !m.quickStartChat(d.SourceChatID, d.CreatorID) {
 			continue
 		}
 		thread, err := m.Store.MaterializeQuickStartFollower(ctx, d)
@@ -421,6 +436,13 @@ func (m *Manager) isOwner(user string) bool {
 
 func (m *Manager) quickStartChat(chat, user string) bool {
 	return m.isOwner(user) || contains(m.Config.Creation.EntryChatIDs, chat) || contains(m.Config.Creation.WorkgroupChatIDs, chat)
+}
+
+func (m *Manager) scopedCreator(ctx context.Context, d store.CreationDraft) (bool, error) {
+	if m.Config.Operator(d.CreatorID) {
+		return false, nil
+	}
+	return m.Store.GroupQuickStartOperator(ctx, d)
 }
 
 func (m *Manager) tickUI(ctx context.Context) error {
@@ -891,7 +913,13 @@ func (m *Manager) advance(ctx context.Context, n Native, d store.CreationDraft) 
 	if err != nil {
 		return err
 	}
-	if !m.Config.Operator(i.CreatorID) || i.OwnerID != m.Config.Access.OwnerOpenID {
+	scoped, err := m.scopedCreator(ctx, d)
+	if err != nil {
+		return err
+	}
+	if i.OwnerID != m.Config.Access.OwnerOpenID || !m.Config.Operator(i.CreatorID) &&
+		(!scoped || i.CreatorID != d.CreatorID || i.ChatID != d.SourceChatID || i.TargetChatID != d.TargetChatID ||
+			i.FollowMode != d.FollowMode || i.WorkspaceMode != d.WorkspaceMode) {
 		return store.ErrConflict
 	}
 	if !sameMembers(i.Members, append([]string{m.Config.Access.OwnerOpenID, i.CreatorID}, m.Config.Groups.AdditionalMemberOpenIDs...)) {
@@ -918,10 +946,10 @@ func (m *Manager) advance(ctx context.Context, n Native, d store.CreationDraft) 
 		}
 	}
 	cwd := i.ExecutionDirectory()
-	if d.ExistingTarget == "group" && !m.quickStartChat(i.ChatID, i.CreatorID) {
+	if d.ExistingTarget == "group" && !scoped && !m.quickStartChat(i.ChatID, i.CreatorID) {
 		return store.ErrIneligible
 	}
-	if i.FollowMode == "topic" && (!m.Config.Creation.TopicsEnabled || !m.creationTopicAuthorized(ctx, d)) {
+	if i.FollowMode == "topic" && (!m.Config.Creation.TopicsEnabled || !scoped && !m.creationTopicAuthorized(ctx, d)) {
 		return store.ErrConflict
 	}
 	chat := i.ChatID
