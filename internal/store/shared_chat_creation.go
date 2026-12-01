@@ -164,7 +164,7 @@ func (s *Store) MaterializeQuickStartFollower(ctx context.Context, d CreationDra
 		if len(d.Attachments) > 0 {
 			state = "collecting"
 		}
-		r, _, err := claimInputTx(ctx, tx, scope, chat, d.SourceMessageID, d.Body, state)
+		r, _, err := claimInputTx(ctx, tx, scope, chat, d.SourceMessageID, d.Body, state, d.CreatorID)
 		if err != nil {
 			return "", err
 		}

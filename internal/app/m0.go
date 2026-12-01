@@ -111,7 +111,7 @@ func (m *M0) Message(ctx context.Context, e *im.P2MessageReceiveV1) error {
 	// Persist before acknowledging the Feishu event; Run consumes received rows.
 	ctx, cancel := context.WithTimeout(ctx, 2*time.Second)
 	defer cancel()
-	_, fresh, err := m.db.Claim(ctx, store.Receipt{AppID: m.cfg.Feishu.AppID, MessageID: ptr(msg.MessageId), ThreadID: m.thread, ChatID: m.chat, Body: text})
+	_, fresh, err := m.db.Claim(ctx, store.Receipt{AppID: m.cfg.Feishu.AppID, MessageID: ptr(msg.MessageId), ThreadID: m.thread, ChatID: m.chat, Body: text, SenderID: ptr(s.SenderId.OpenId)})
 	if err == nil && fresh {
 		m.evidence("m0.input_received", map[string]any{"message_id": ptr(msg.MessageId), "thread_id": m.thread})
 	}

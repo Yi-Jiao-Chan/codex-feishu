@@ -66,7 +66,7 @@ func (s *Store) ReceiveSubmissionInput(ctx context.Context, scope SubmissionScop
 	if seen != 0 {
 		return Receipt{}, false, tx.Commit()
 	}
-	r, fresh, err := claimInputTx(ctx, tx, scope, chat, in.MessageID, in.Body, "received")
+	r, fresh, err := claimInputTx(ctx, tx, scope, chat, in.MessageID, in.Body, "received", in.SenderID)
 	if err == nil {
 		err = recordInputSourceTopicTx(ctx, tx, r.ID, in.SourceRootID, in.SourceThreadID)
 	}

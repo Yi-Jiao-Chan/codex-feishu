@@ -7,6 +7,7 @@ import (
 	"errors"
 	"testing"
 
+	"codex-feishu/internal/rules"
 	im "github.com/larksuite/oapi-sdk-go/v3/service/im/v1"
 )
 
@@ -17,6 +18,12 @@ func TestGroupAllowUsesStructuredMentionsAndScopesTaskInput(t *testing.T) {
 	r.Config.Access.OwnerOpenID = owner
 	r.Config.Access.OperatorOpenIDs = append(r.Config.Access.OperatorOpenIDs, owner)
 	r.Command = (Commands{Store: db, Config: r.Config}).Handle
+	defaults, err := rules.DefaultPolicy("Asia/Shanghai")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defaults.QuietStart, defaults.QuietEnd = "23:00", "08:00"
+	r.NotificationDefaults = &defaults
 	allow := func(chat, user, message string, mentions ...string) {
 		t.Helper()
 		e := receiverMessage(t, chat, user, message, "group", true)
@@ -82,9 +89,21 @@ func TestGroupAllowUsesStructuredMentionsAndScopesTaskInput(t *testing.T) {
 	if _, err := db.CommandReply(ctx, "host", "app", "group-control"); !errors.Is(err, sql.ErrNoRows) {
 		t.Fatalf("scoped member reached control command: %v", err)
 	}
-	receipts, err := db.Receipts(ctx, "thread")
+	policy, err := db.NotificationPolicy(ctx, "app", member)
+	if err != nil || policy.QuietStart != defaults.QuietStart || policy.QuietEnd != defaults.QuietEnd {
+		t.Fatal("member input did not inherit notification settings", err)
+	}
+	if _, err := db.NotificationPolicy(ctx, "app", other); !errors.Is(err, sql.ErrNoRows) {
+		t.Fatal("unauthorized input created a notification policy", err)
+	}
+	receipts, err := db.ReceiptsForDeployment(ctx, "host", "thread")
 	if err != nil || len(receipts) != 2 {
 		t.Fatal("unexpected task input count", len(receipts), err)
+	}
+	for _, receipt := range receipts {
+		if receipt.SenderID != member {
+			t.Fatal("receipt did not persist the authenticated sender")
+		}
 	}
 	var gotRoot, gotPlatform string
 	err = db.DB.QueryRowContext(ctx, `SELECT root_message_id,platform_thread_id FROM input_source_topics

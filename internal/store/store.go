@@ -132,7 +132,7 @@ func (s *Store) Bind(ctx context.Context, thread, chat string) error {
 
 type Receipt struct {
 	ID, AppID, MessageID, ThreadID, ChatID, Body, ClientID, QueueID, State, CardID, ActionToken, ReplyMessageID string
-	SourceRootID, SourceThreadID                                                                                string
+	SourceRootID, SourceThreadID, SenderID                                                                      string
 }
 
 func (r Receipt) ReplyID() string {
@@ -147,7 +147,7 @@ func (s *Store) Claim(ctx context.Context, r Receipt) (Receipt, bool, error) {
 	r.ClientID = "cfb-" + r.ID
 	r.ActionToken = ID()
 	r.State = "received"
-	result, err := s.DB.ExecContext(ctx, "INSERT OR IGNORE INTO m0_receipts(id,app_id,message_id,thread_id,chat_id,body,client_id,state,action_token) VALUES(?,?,?,?,?,?,?,?,?)", r.ID, r.AppID, r.MessageID, r.ThreadID, r.ChatID, r.Body, r.ClientID, r.State, r.ActionToken)
+	result, err := s.DB.ExecContext(ctx, "INSERT OR IGNORE INTO m0_receipts(id,app_id,message_id,thread_id,chat_id,body,client_id,state,action_token,sender_id) VALUES(?,?,?,?,?,?,?,?,?,?)", r.ID, r.AppID, r.MessageID, r.ThreadID, r.ChatID, r.Body, r.ClientID, r.State, r.ActionToken, r.SenderID)
 	if err != nil {
 		return r, false, err
 	}

@@ -108,15 +108,15 @@ func (s *Store) OpenAttachmentBatch(ctx context.Context, scope SubmissionScope, 
 	return scanAttachmentBatch(s.DB.QueryRowContext(ctx, `SELECT `+attachmentBatchColumns+` FROM attachment_batches WHERE host_id=? AND app_id=? AND thread_id=? AND chat_id=? AND sender_id=? AND state='open'`, scope.HostID, scope.AppID, scope.ThreadID, chat, sender))
 }
 
-func claimInputTx(ctx context.Context, tx *sql.Tx, scope SubmissionScope, chat, message, body, state string) (Receipt, bool, error) {
+func claimInputTx(ctx context.Context, tx *sql.Tx, scope SubmissionScope, chat, message, body, state, sender string) (Receipt, bool, error) {
 	if state != "draft" {
 		if err := adoptSubmissionOrderTx(ctx, tx, scope, chat); err != nil {
 			return Receipt{}, false, err
 		}
 	}
-	r := Receipt{ID: ID(), AppID: scope.AppID, ThreadID: scope.ThreadID, ChatID: chat, MessageID: message, Body: body, State: state, ActionToken: ID()}
+	r := Receipt{ID: ID(), AppID: scope.AppID, ThreadID: scope.ThreadID, ChatID: chat, MessageID: message, Body: body, State: state, ActionToken: ID(), SenderID: sender}
 	r.ClientID = "cfb-" + r.ID
-	res, err := tx.ExecContext(ctx, `INSERT OR IGNORE INTO m0_receipts(id,app_id,message_id,thread_id,chat_id,body,client_id,state,action_token) VALUES(?,?,?,?,?,?,?,?,?)`, r.ID, r.AppID, message, r.ThreadID, chat, body, r.ClientID, state, r.ActionToken)
+	res, err := tx.ExecContext(ctx, `INSERT OR IGNORE INTO m0_receipts(id,app_id,message_id,thread_id,chat_id,body,client_id,state,action_token,sender_id) VALUES(?,?,?,?,?,?,?,?,?,?)`, r.ID, r.AppID, message, r.ThreadID, chat, body, r.ClientID, state, r.ActionToken, r.SenderID)
 	if err != nil {
 		return r, false, err
 	}
@@ -196,7 +196,7 @@ func (s *Store) ReceiveAttachmentInput(ctx context.Context, in AttachmentInput, 
 		}
 	}
 	if b.ID == "" && resources == 0 {
-		r, fresh, err := claimInputTx(ctx, tx, in.Scope, chat, in.MessageID, in.Body, "received")
+		r, fresh, err := claimInputTx(ctx, tx, in.Scope, chat, in.MessageID, in.Body, "received", in.SenderID)
 		if err != nil {
 			return b, false, err
 		}
@@ -236,7 +236,7 @@ func (s *Store) ReceiveAttachmentInput(ctx context.Context, in AttachmentInput, 
 			return b, false, err
 		}
 	}
-	r, fresh, err := claimInputTx(ctx, tx, in.Scope, chat, in.MessageID, in.Body, "draft")
+	r, fresh, err := claimInputTx(ctx, tx, in.Scope, chat, in.MessageID, in.Body, "draft", in.SenderID)
 	if err != nil || !fresh {
 		return b, false, err
 	}

@@ -18,7 +18,14 @@ func mentionFixture(t *testing.T, policy rules.Policy, event time.Time) (*Store,
 		t.Fatal(err)
 	}
 	m := Mirror{Key: "final", TurnID: "turn", Kind: "final", Card: cards.Message("AI", "Codex", "public result"), Terminal: true, ParentMessageID: "original-input", EventType: "completed", EventAt: event.Unix()}
-	stage(t, s, event.UnixMilli()+1000, m)
+	ctx := context.Background()
+	r, fresh, err := s.Claim(ctx, Receipt{AppID: "app", ThreadID: "thread", ChatID: "chat", MessageID: m.ParentMessageID, SenderID: "ou_user"})
+	if err != nil || !fresh {
+		t.Fatal("claiming linked input", err)
+	}
+	if err := s.StageSnapshot(ctx, "host", "thread", []Mirror{m}, []InputLink{{ReceiptID: r.ID, TurnID: m.TurnID, ItemID: "user-item"}}, Watermark{ObservedAtMS: event.UnixMilli() + 1000}); err != nil {
+		t.Fatal(err)
+	}
 	return s, path, MentionOptions{Enabled: true, Targets: []string{"ou_user"}, ChatID: "chat", MemberIDs: []string{"ou_user"}}, m
 }
 
@@ -336,8 +343,8 @@ func TestMentionsFirstDisabledConfigurationCannotBeReenabledForOldEvent(t *testi
 	if err := s.ScheduleMentions(ctx, "host", "thread", options); err != nil {
 		t.Fatal(err)
 	}
-	if lenMustMentionDecisions(t, s) != 0 {
-		t.Fatal("later config created recipients for an old event")
+	if d := mentionDecision(t, s); d.OpenID != "ou_user" || d.State != "suppressed" || d.Reason != "disabled" {
+		t.Fatalf("later config reenabled a disabled Feishu reminder: %+v", d)
 	}
 	bindMirrorThread(t, s)
 	if a := mentionClaim(t, s, options, event.Add(time.Minute)); hasMention(a.Card) {

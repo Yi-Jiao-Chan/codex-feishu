@@ -110,8 +110,12 @@ func (s *Store) ScheduleMentions(ctx context.Context, host, thread string, optio
 		if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM outbound_attempts WHERE host_id=? AND thread_id=? AND mirror_key=?`, host, thread, m.Key).Scan(&attempted); err != nil {
 			return err
 		}
+		targets, err := replyMentionTargets(ctx, tx, app, m, options.Targets)
+		if err != nil {
+			return err
+		}
 		seen := map[string]bool{}
-		for _, id := range options.Targets {
+		for _, id := range targets {
 			if seen[id] {
 				continue
 			}
@@ -140,6 +144,29 @@ func (s *Store) ScheduleMentions(ctx context.Context, host, thread string, optio
 		}
 	}
 	return tx.Commit()
+}
+
+// A Feishu reply uses the receipt linked to the frozen parent of this turn.
+// Later steer inputs cannot change the recipient. Old receipts without a
+// verified sender still get the reply body, without a mention.
+func replyMentionTargets(ctx context.Context, tx *sql.Tx, app string, m Mirror, defaults []string) ([]string, error) {
+	if m.Kind != "final" || m.ParentMessageID == "" {
+		return defaults, nil
+	}
+	var sender string
+	var matches int
+	err := tx.QueryRowContext(ctx, `SELECT COUNT(*),COALESCE(MIN(r.sender_id),'')
+		FROM input_history_links h JOIN m0_receipts r ON r.id=h.receipt_id
+		WHERE h.host_id=? AND h.thread_id=? AND h.turn_id=? AND r.app_id=? AND r.thread_id=h.thread_id
+		  AND COALESCE(NULLIF(r.reply_message_id,''),r.message_id)=?`,
+		m.HostID, m.ThreadID, m.TurnID, app, m.ParentMessageID).Scan(&matches, &sender)
+	if err != nil {
+		return nil, err
+	}
+	if matches != 1 || !cards.ValidMentionID(sender) {
+		return nil, nil
+	}
+	return []string{sender}, nil
 }
 
 func (s *Store) MentionDecisions(ctx context.Context, host, thread, key string) ([]MentionDecision, error) {
@@ -285,11 +312,15 @@ func mentionEventPolicyReason(ctx context.Context, tx *sql.Tx, app, user string,
 
 func prepareMirrorMentions(ctx context.Context, tx *sql.Tx, m Mirror, a *MirrorAttempt, options MentionOptions) ([]string, error) {
 	decisions, err := mentionDecisions(ctx, tx, m.HostID, m.ThreadID, m.Key)
-	if err != nil {
+	if err != nil || len(decisions) == 0 {
 		return nil, err
 	}
 	var app string
 	if err := tx.QueryRowContext(ctx, `SELECT app_id FROM deployment WHERE host_id=?`, m.HostID).Scan(&app); err != nil {
+		return nil, err
+	}
+	targets, err := replyMentionTargets(ctx, tx, app, m, options.Targets)
+	if err != nil {
 		return nil, err
 	}
 	var selected []string
@@ -304,7 +335,7 @@ func prepareMirrorMentions(ctx context.Context, tx *sql.Tx, m Mirror, a *MirrorA
 		if reason == "" && a.Operation == "update" {
 			reason = "update"
 		}
-		if reason == "" && !containsMentionID(options.Targets, d.OpenID) {
+		if reason == "" && !containsMentionID(targets, d.OpenID) {
 			reason = "target_removed"
 		}
 		if reason == "" && (options.ChatID != a.ChatID || !containsMentionID(options.MemberIDs, d.OpenID)) {
