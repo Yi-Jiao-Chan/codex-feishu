@@ -9,6 +9,7 @@ import (
 	"errors"
 
 	"codex-feishu/internal/cot"
+	"codex-feishu/internal/feishu"
 )
 
 // CoT shares the existing outbox and write lease. Only its acknowledged public
@@ -22,6 +23,36 @@ CREATE TABLE IF NOT EXISTS cot_deliveries (
  FOREIGN KEY(host_id,thread_id,mirror_key) REFERENCES mirrors(host_id,thread_id,mirror_key)
 );
 `
+
+func migrateCOTEventBudgets(tx *sql.Tx) error {
+	var present int
+	if err := tx.QueryRow(`SELECT COUNT(*) FROM pragma_table_info('outbound_attempts') WHERE name='cot_event_count'`).Scan(&present); err != nil {
+		return err
+	}
+	if present == 0 {
+		if _, err := tx.Exec(`ALTER TABLE outbound_attempts ADD COLUMN cot_event_count INTEGER NOT NULL DEFAULT 0 CHECK(cot_event_count BETWEEN 0 AND 50)`); err != nil {
+			return err
+		}
+	}
+	// Old compacted attempts have no exact event count. Count their maximum
+	// possible size. Leave pending and ambiguous attempts' state hashes intact.
+	_, err := tx.Exec(`WITH legacy AS (
+	 SELECT d.host_id,d.thread_id,d.mirror_key,MIN(?,COUNT(a.attempt_id)*?) AS budget
+	  FROM cot_deliveries d JOIN outbound o USING(host_id,thread_id,mirror_key)
+	  JOIN outbound_attempts a USING(host_id,thread_id,mirror_key)
+	  WHERE d.completed=0 AND o.state IN ('ready','confirmed') AND a.cot_step='append' AND a.state='confirmed'
+	    AND CASE WHEN json_valid(d.state_json) THEN
+	      json_extract(d.state_json,'$.started')=1 AND NOT json_extract(d.state_json,'$.finished')
+	      AND COALESCE(json_extract(d.state_json,'$.event_count'),0)=0 END
+	  GROUP BY d.host_id,d.thread_id,d.mirror_key
+	 )
+	 UPDATE cot_deliveries AS d
+	  SET state_json=json_set(d.state_json,'$.event_count',l.budget,
+	   '$.legacy_recovery',json(CASE WHEN l.budget>=? THEN 'true' ELSE 'false' END))
+	  FROM legacy l WHERE d.host_id=l.host_id AND d.thread_id=l.thread_id AND d.mirror_key=l.mirror_key`,
+		cot.SegmentHardLimit, feishu.MaxCOTEvents, cot.SegmentSoftLimit)
+	return err
+}
 
 func cotStateHash(raw string) string {
 	sum := sha256.Sum256([]byte(raw))
@@ -120,15 +151,40 @@ func prepareCOTAttempt(ctx context.Context, tx *sql.Tx, m Mirror, a *MirrorAttem
 		if json.Unmarshal([]byte(stateJSON), &state) != nil {
 			return false, ErrConflict
 		}
+		if state.Started && state.EventCount == 0 && !state.Finished {
+			if err := tx.QueryRowContext(ctx, `SELECT MIN(?,COALESCE(SUM(CASE WHEN cot_event_count>0 THEN cot_event_count ELSE ? END),0))
+			 FROM outbound_attempts WHERE host_id=? AND thread_id=? AND mirror_key=? AND cot_step='append' AND state='confirmed'`,
+				cot.SegmentHardLimit, feishu.MaxCOTEvents, m.HostID, m.ThreadID, m.Key).Scan(&state.EventCount); err != nil {
+				return false, err
+			}
+			state.LegacyRecovery = state.EventCount >= cot.SegmentSoftLimit
+		}
 		if state.Finished {
 			a.COTStep = "complete"
 			a.COTCaughtUp = true
 		} else {
-			batch, err := cot.Plan(doc, state, a.CreatedAtMS)
+			var batch cot.Batch
+			var err error
+			closing := state.ClosingSegment || state.LegacyRecovery
+			if !closing {
+				batch, err = cot.Plan(doc, state, a.CreatedAtMS)
+				closing = batch.Rollover && len(batch.Events) == 0
+			}
+			if err == nil && closing {
+				batch, err = cot.CloseSegment(doc, state, a.CreatedAtMS)
+			}
 			if err != nil {
 				return false, err
 			}
 			if len(batch.Events) == 0 {
+				if closing && batch.State.SegmentFinished {
+					next, err := json.Marshal(batch.State)
+					if err != nil {
+						return false, err
+					}
+					a.COTStep, a.COTState = "complete", string(next)
+					return true, nil
+				}
 				if !batch.CaughtUp {
 					return false, ErrConflict
 				}
@@ -181,14 +237,39 @@ func finishCOTMirror(ctx context.Context, tx *sql.Tx, a MirrorAttempt, m Mirror,
 		if actualID != "" || a.COTID != "" || cotID == "" || m.RemoteID != "" {
 			return "", ErrConflict
 		}
+		if next.Segment > 0 {
+			var duplicate bool
+			err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM outbound_attempts WHERE host_id=? AND thread_id=? AND mirror_key=?
+			 AND cot_step='complete' AND state='confirmed' AND (remote_id=? OR cot_id=?))`, a.HostID, a.ThreadID, a.Key, remoteID, cotID).Scan(&duplicate)
+			if err != nil {
+				return "", err
+			}
+			if duplicate {
+				return "", ErrConflict
+			}
+		}
 		actualID = cotID
 	} else if actualID == "" || a.COTID != actualID || remoteID != a.TargetMessageID || remoteID != m.RemoteID || cotID != actualID {
 		return "", ErrConflict
 	}
-	if a.COTStep == "complete" {
+	storedState := a.COTState
+	if a.COTStep == "complete" && next.ClosingSegment {
+		if !next.SegmentFinished {
+			return "", ErrConflict
+		}
+		doc, native, err := cot.Parse(a.Card)
+		if err != nil || !native {
+			return "", ErrConflict
+		}
+		next = next.NextSegment(doc)
+		encoded, err := json.Marshal(next)
+		if err != nil {
+			return "", err
+		}
+		storedState, actualID, remoteID = string(encoded), "", ""
+	} else if a.COTStep == "complete" {
 		completed = true
 	}
-	storedState := a.COTState
 	if completed {
 		storedState = "{}"
 	}

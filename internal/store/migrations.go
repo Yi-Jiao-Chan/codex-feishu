@@ -5,7 +5,7 @@ import (
 	"errors"
 )
 
-const SchemaVersion = 40
+const SchemaVersion = 41
 
 const LegacyAdoptionSchema = `
 CREATE TABLE legacy_adoptions (
@@ -588,6 +588,14 @@ ALTER TABLE outbound_attempts ADD COLUMN platform_thread_id TEXT NOT NULL DEFAUL
 			}
 		}
 		if _, err = tx.Exec("PRAGMA user_version=40"); err != nil {
+			return err
+		}
+	}
+	if version < 41 {
+		if err = migrateCOTEventBudgets(tx); err != nil {
+			return err
+		}
+		if _, err = tx.Exec("PRAGMA user_version=41"); err != nil {
 			return err
 		}
 	}

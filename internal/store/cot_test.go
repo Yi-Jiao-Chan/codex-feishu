@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -480,6 +481,71 @@ PRAGMA user_version=30;`); err != nil {
 	var deliveries int
 	if err := reopened.DB.QueryRow(`SELECT COUNT(*) FROM cot_deliveries`).Scan(&deliveries); err != nil || deliveries != 0 {
 		t.Fatalf("unexpected CoT receipt for legacy card: %d %v", deliveries, err)
+	}
+}
+
+func TestCOTRolloverMigratesSaturatedLegacyStreamWithoutReplayingOverflow(t *testing.T) {
+	ctx := context.Background()
+	s, path := cotTestFixture(t)
+	doc := cotTestDocument("inProgress", true)
+	doc.Items = []cot.Item{{ID: "latest", Kind: "message", Text: "latest recoverable progress", TimestampMS: 101}}
+	cotTestStage(t, s, 200, doc, false)
+	cotTestFinish(t, s, cotTestClaim(t, s, 1000))
+	cotTestFinish(t, s, cotTestClaim(t, s, 4000))
+	_, raw, _ := cotTestDelivery(t, s)
+	var state cot.State
+	if err := json.Unmarshal([]byte(raw), &state); err != nil {
+		t.Fatal(err)
+	}
+	state.EventCount = 0
+	for n := range 252 {
+		state.Items[fmt.Sprintf("old-tool-%d", n)] = cot.ItemState{Kind: "tool", Tool: cot.ToolState{Started: true, Args: true, Ended: true, Result: "settled"}}
+	}
+	legacy, err := json.Marshal(state)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.DB.Exec(`UPDATE cot_deliveries SET state_json=? WHERE mirror_key=?`, string(legacy), cotTestKey); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.DB.Exec(`WITH RECURSIVE n(x) AS (VALUES(1) UNION ALL SELECT x+1 FROM n WHERE x<250)
+	 INSERT INTO outbound_attempts(attempt_id,host_id,thread_id,mirror_key,revision,operation,chat_id,parent_message_id,target_message_id,card_json,created_at_ms,state,remote_id,cot_step,cot_id)
+	 SELECT 'legacy-'||x,'host','thread',?,1,'update','chat',?,?, '',4000+x,'confirmed',?,'append',? FROM n`,
+		cotTestKey, cotTestInputID, cotTestRemoteID, cotTestRemoteID, cotTestNativeID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.DB.Exec(`ALTER TABLE outbound_attempts DROP COLUMN cot_event_count; PRAGMA user_version=40`); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	s, err = Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	cotTestStage(t, s, 5000, doc, false) // Identical to the compacted, confirmed snapshot.
+	close := cotTestClaim(t, s, 7000)
+	if close.COTStep != "complete" || close.COTEvents != "[]" || close.TargetMessageID != cotTestRemoteID {
+		t.Fatal("legacy rollover attempted to append to the saturated message")
+	}
+	cotTestFinish(t, s, close)
+	create := cotTestClaim(t, s, 10000)
+	if create.COTStep != "create" || create.ParentMessageID != cotTestInputID || create.TargetMessageID != "" {
+		t.Fatal("continuation escaped its original anchor")
+	}
+	if err := s.FinishCOTAttempt(ctx, create.ID, "confirmed", "continued-message", "continued-cot"); err != nil {
+		t.Fatal(err)
+	}
+	appendAttempt := cotTestClaim(t, s, 13000)
+	if appendAttempt.COTStep != "append" || appendAttempt.TargetMessageID != "continued-message" ||
+		!strings.Contains(appendAttempt.COTEvents, "latest recoverable progress") || strings.Contains(appendAttempt.COTEvents, "old-tool") {
+		t.Fatal("continuation did not recover only the latest public progress")
+	}
+	var events int
+	if err := s.DB.QueryRow(`SELECT cot_event_count FROM outbound_attempts WHERE attempt_id=?`, appendAttempt.ID).Scan(&events); err != nil || events != 4 {
+		t.Fatal("missing durable batch event count", events, err)
 	}
 }
 
